@@ -19,7 +19,7 @@ import os
 import sys
 from typing import Any
 
-from catia_mcp.connection import CATIAConnection
+from catia_mcp.connection import CATIAConnection, body_has_no_solid
 
 # Factory methods probed on an active Part document. These lists mirror
 # the methods the real tools call, so a probe that fails here fails the
@@ -221,6 +221,10 @@ class DiagnosticsTools:
             except AttributeError:
                 spa = self.conn.app.GetWorkbench("SPAWorkbench")
             body = part.Bodies.Item(1)
+            if body_has_no_solid(body):
+                # Measuring an empty body breaks its later measurements.
+                probe["measurable"] = "not probed: the first body has no solid yet"
+                return probe
             ref = part.CreateReferenceFromObject(body)
             measurable = spa.GetMeasurable(ref)
         except Exception as e:

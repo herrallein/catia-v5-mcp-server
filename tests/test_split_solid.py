@@ -67,7 +67,7 @@ def make_tools():
     conn = CATIAConnection()
     conn.ensure_connected = lambda: None  # type: ignore[method-assign]
     conn.get_active_part = lambda: part  # type: ignore[method-assign]
-    conn.refresh_display = lambda: None  # type: ignore[method-assign]
+    conn.refresh_display = lambda **_: None  # type: ignore[method-assign]
 
     return PartDesignTools(conn), part, body, gsd_plane, nested_surf, plane_yz, split_calls
 

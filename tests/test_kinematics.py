@@ -116,7 +116,7 @@ def make_assembly(existing_mech: FakeMechanism | None = None):
         ApplyWorkMode=lambda mode: None,
         GetTechnologicalObject=lambda kind: MechCollection(mechs_list),
     )
-    conn = SimpleNamespace(get_active_product=lambda: root, refresh_display=lambda: None)
+    conn = SimpleNamespace(get_active_product=lambda: root, refresh_display=lambda **_: None)
     return KinematicsTools(conn), mechs_list, ref_calls
 
 
@@ -220,3 +220,43 @@ def test_drive_mechanism_requires_a_value():
     )
     with pytest.raises(ValueError, match="value"):
         tools.execute("catia_kin_drive_mechanism", {})
+
+
+def test_joint_made_by_hand_is_listed_not_taken_for_the_requested_pair():
+    mech = FakeMechanism()
+    mech.AddJoint(PRISMATIC_TYPE, ["hand-made"])  # CATIA cannot tell its components
+    tools, _, _ = make_assembly(existing_mech=mech)
+    out = json.loads(
+        tools.execute(
+            "catia_kin_create_prismatic_joint",
+            {"component_a": "Part1.1", "component_b": "Part2.1"},
+        )
+    )
+    assert out["already_existed"] is False
+    assert out["other_joints_of_this_type"] == ["Prismatic.1"]
+    assert len(mech.joint_calls) == 2
+    # the same pair again, either order, is recognised
+    again = json.loads(
+        tools.execute(
+            "catia_kin_create_prismatic_joint",
+            {"component_a": "Part2.1", "component_b": "Part1.1"},
+        )
+    )
+    assert again["already_existed"] is True
+    assert again["joint"]["name"] == "Prismatic.2"
+
+
+def test_joint_is_recorded_even_when_its_command_fails():
+    mech = FakeMechanism()
+
+    def broken_command(cmd_type, joint):
+        raise RuntimeError("command failed")
+
+    mech.AddCommand = broken_command
+    tools, _, _ = make_assembly(existing_mech=mech)
+    args = {"component_a": "Part1.1", "component_b": "Part2.1", "command_length_mm": 5.0}
+    with pytest.raises(RuntimeError, match="AddCommand"):
+        tools.execute("catia_kin_create_prismatic_joint", args)
+    again = json.loads(tools.execute("catia_kin_create_prismatic_joint", args))
+    assert again["already_existed"] is True
+    assert len(mech.joint_calls) == 1

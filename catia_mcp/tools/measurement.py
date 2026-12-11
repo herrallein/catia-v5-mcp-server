@@ -10,7 +10,8 @@ import math
 import re
 from typing import Any
 
-from catia_mcp.connection import CATIAConnection
+from catia_mcp.agent_meta import FeatureUpdateError, describe_com_error, is_com_error
+from catia_mcp.connection import CATIAConnection, body_has_no_solid
 from catia_mcp.tools.topology import (
     box_of,
     circle_extremes,
@@ -458,6 +459,12 @@ class MeasurementTools:
         spa = self._spa_workbench()
         part = self.conn.get_active_part()
         body = self.conn.get_active_part_body()
+        if body_has_no_solid(body):
+            raise ValueError(
+                f"Body '{body.Name}' has no solid yet, so there is nothing to measure "
+                "(measuring an empty body would also break later measurements of it "
+                "in CATIA). Create a feature first."
+            )
         ref = part.CreateReferenceFromObject(body)
 
         measurable = _bound_measurable(spa.GetMeasurable(ref))
@@ -737,10 +744,30 @@ class MeasurementTools:
         part = self.conn.get_active_part()
         params = part.Parameters
 
-        param = params.Item(name)
+        try:
+            param = params.Item(name)
+        except Exception as error:
+            raise ValueError(
+                f"No parameter named '{name}'; list them with catia_get_parameters."
+            ) from error
         old_value = param.Value
         param.Value = value
-        part.Update()
+        try:
+            part.Update()
+        except Exception as error:
+            # Leave the part as it was: a value CATIA cannot rebuild breaks
+            # every feature downstream of it.
+            restored = "restored"
+            try:
+                param.Value = old_value
+                part.Update()
+            except Exception:
+                restored = "could NOT be restored; set it back by hand"
+            raise FeatureUpdateError(
+                f"CATIA could not rebuild the part with '{name}' = {value} "
+                f"({describe_com_error(error) if is_com_error(error) else error}); "
+                f"the old value {old_value} was {restored}."
+            ) from error
 
         self.conn.refresh_display()
         return f"Parameter '{name}' changed: {old_value} -> {value}"

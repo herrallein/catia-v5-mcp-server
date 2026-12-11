@@ -85,7 +85,7 @@ def make_assembly(update=lambda: None):
         CreateReferenceFromName=instance_reference,
         Update=update,
     )
-    conn = SimpleNamespace(get_active_product=lambda: product, refresh_display=lambda: None)
+    conn = SimpleNamespace(get_active_product=lambda: product, refresh_display=lambda **_: None)
     return AssemblyTools(conn), constraints, names
 
 

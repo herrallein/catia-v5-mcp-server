@@ -41,7 +41,7 @@ class _Sel:
 
 def test_remove_created_feature_deletes_only_that_feature():
     sel = _Sel()
-    conn = SimpleNamespace(hso=sel, refresh_display=lambda: None)
+    conn = SimpleNamespace(hso=sel, refresh_display=lambda **_: None)
     tools = PartDesignTools(conn)
     pocket = SimpleNamespace(Name="Pocket.1")
     part = SimpleNamespace(Update=lambda: None)
@@ -55,7 +55,7 @@ def test_remove_created_feature_reports_failure():
         def Delete(self):
             raise RuntimeError("locked")
 
-    conn = SimpleNamespace(hso=Bad(), refresh_display=lambda: None)
+    conn = SimpleNamespace(hso=Bad(), refresh_display=lambda **_: None)
     msg = PartDesignTools(conn)._remove_created_feature(
         SimpleNamespace(Update=lambda: None), SimpleNamespace(Name="Pocket.2")
     )
@@ -76,7 +76,7 @@ class _Names:
 
 def test_remove_created_feature_says_when_catia_took_the_sketch_too():
     """V5R20 deletes the absorbed profile sketch with the pocket (live run)."""
-    conn = SimpleNamespace(hso=_Sel(), refresh_display=lambda: None)
+    conn = SimpleNamespace(hso=_Sel(), refresh_display=lambda **_: None)
     part = SimpleNamespace(Update=lambda: None)
     tools = PartDesignTools(conn)
     gone = tools._remove_created_feature(

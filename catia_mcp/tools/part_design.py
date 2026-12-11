@@ -11,9 +11,12 @@ import json
 import re
 from typing import Any
 
+from catia_mcp.agent_meta import FeatureUpdateError, describe_com_error, is_com_error
 from catia_mcp.connection import (
     CATIAConnection,
     _collection_contains_name,
+    body_has_no_solid,
+    com_type_name,
     resolve_in_work_body,
 )
 from catia_mcp.tools.topology import topology_references
@@ -66,13 +69,26 @@ def _set_prop(obj: Any, name: str, value: Any) -> bool:
             return False
 
 
-def _force_solid_inwork(part: Any, sketch: Any) -> None:
+def _error_text(error: BaseException) -> str:
+    return describe_com_error(error) if is_com_error(error) else str(error)
+
+
+def _is_up_to_date(part: Any, feature: Any) -> bool | None:
+    """Part.IsUpToDate(feature); None when CATIA cannot tell."""
+    try:
+        return bool(part.IsUpToDate(feature))
+    except Exception:
+        return None
+
+
+def _force_solid_inwork(part: Any, sketch: Any) -> Any:
     """Make the body owning ``sketch`` the in-work object.
 
     Freshly created Part documents start with a Geometrical Set as the
     in-work object; Pad/Pocket/Hole/Shaft/Groove then fail with E_FAIL
     (field-verified on V5-6R2020). ``Sketch.Parent`` is the Sketches
     collection, so climb one more level to reach the owning Body.
+    Returns that body (None when it could not be set).
     """
     try:
         target = part.MainBody
@@ -85,8 +101,9 @@ def _force_solid_inwork(part: Any, sketch: Any) -> None:
         except Exception:
             pass
         part.InWorkObject = target
+        return target
     except Exception:
-        pass
+        return None
 
 
 class PartDesignTools:
@@ -112,13 +129,19 @@ class PartDesignTools:
                         },
                         "direction": {
                             "type": "string",
-                            "description": "Extrusion direction: 'normal' (default), 'reverse', 'both'",
+                            "description": (
+                                "Extrusion direction: 'normal' (default), 'reverse', or 'both' "
+                                "(same as symmetric: height on EACH side)"
+                            ),
                             "enum": ["normal", "reverse", "both"],
                             "default": "normal",
                         },
                         "symmetric": {
                             "type": "boolean",
-                            "description": "If true, extrude equally on both sides (total = height)",
+                            "description": (
+                                "If true, extrude 'height' on EACH side of the sketch plane: "
+                                "total thickness = 2 x height (field-checked on V5R20)"
+                            ),
                             "default": False,
                         },
                         "sketch_name": {
@@ -150,7 +173,11 @@ class PartDesignTools:
                         },
                         "symmetric": {
                             "type": "boolean",
-                            "description": "If true, mirrored extent: cuts equally on both sides (reliable on V5-6R2020, where DirectionOrientation may not flip the cut side)",
+                            "description": (
+                                "If true, mirrored extent: cuts 'depth' on EACH side of the sketch "
+                                "plane (total 2 x depth). Reliable where 'reverse' may not flip "
+                                "the cut side."
+                            ),
                             "default": False,
                         },
                         "sketch_name": {
@@ -341,8 +368,10 @@ class PartDesignTools:
             {
                 "name": "catia_circ_pattern",
                 "description": (
-                    "Create a Circular Pattern of the last feature. "
-                    "Duplicates a feature around a central axis."
+                    "Create a Circular Pattern of the last feature (or feature_name) around "
+                    "an X, Y or Z axis. With the axis through the origin (default) the "
+                    "origin plane normal is used and any part works; an axis through "
+                    "another 'center' needs a part without geometrical sets."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -754,7 +783,22 @@ class PartDesignTools:
                     f"Available: {names or 'none'}."
                 )
 
-        # Get the last sketch
+        # The sketch closed last in this document, when it is in this body:
+        # Sketches.Item(Count) is not the newest sketch once features have
+        # been deleted or reordered.
+        # A sketch made outside this server after that close (more sketches
+        # than then) wins, as it did before: it is the user's newest one.
+        last = getattr(self.conn, "last_closed_sketch", None)
+        if last:
+            try:
+                document = str(part.Parent.Name)
+            except Exception:
+                document = None
+            if last[0] == document and sketches.Count <= last[2]:
+                try:
+                    return sketches.Item(last[1])
+                except Exception:
+                    pass
         if sketches.Count == 0:
             raise RuntimeError("No sketches found in the active body. Create a sketch first.")
         return sketches.Item(sketches.Count)
@@ -788,11 +832,12 @@ class PartDesignTools:
         # V5-6R2020: solid features fail with E_FAIL unless the sketch's
         # owning BODY is the in-work object (fresh documents start on a
         # Geometrical Set).
-        _force_solid_inwork(part, sketch)
+        body = _force_solid_inwork(part, sketch) or body
         height = args["height"]
         direction = args.get("direction", "normal")
         symmetric = args.get("symmetric", False)
 
+        before = self._body_volume_mm3(part, body)
         pad = sf.AddNewPad(sketch, height)
 
         if symmetric:
@@ -802,12 +847,19 @@ class PartDesignTools:
         elif direction == "both":
             pad.IsSymmetric = True
 
-        part.UpdateObject(pad)
-        self.conn.refresh_display()
-        return f"Pad created: {height} mm ({direction}). Feature: '{pad.Name}'"
+        note = self._update_created(
+            part, pad, "the pad", body=body, before=before, sketch_name=str(sketch.Name)
+        )
+        if symmetric or direction == "both":
+            extent = f"{height} mm on each side of the sketch (total {2 * height} mm)"
+        else:
+            extent = f"{height} mm ({direction})"
+        return f"Pad created: {extent}. Feature: '{pad.Name}'.{note}"
 
     def _body_volume_mm3(self, part: Any, body: Any) -> float | None:
         """Measure the body's solid volume in mm3, or None if unavailable."""
+        if body_has_no_solid(body):
+            return 0.0  # never measure it: see body_has_no_solid
         try:
             doc = part.Parent
             try:
@@ -836,7 +888,7 @@ class PartDesignTools:
 
         sketch = self._get_last_sketch(args.get("sketch_name"))
         # V5-6R2020: see _pad - the sketch's owning body must be in-work.
-        _force_solid_inwork(part, sketch)
+        body = _force_solid_inwork(part, sketch) or body
         depth = args["depth"]
         reverse = args.get("direction") == "reverse"
         symmetric = args.get("symmetric", False)
@@ -861,7 +913,9 @@ class PartDesignTools:
             # (field-verified: the wrong side produces a tree feature that
             # removes nothing).
             pocket.DirectionOrientation = 1 if reverse else 0
-        part.UpdateObject(pocket)
+        rebuild_warning = self._rebuild_created(
+            part, pocket, "the pocket", body=body, sketch_name=str(sketch.Name)
+        )
 
         explicit_direction = "direction" in args
         flipped = False
@@ -906,11 +960,11 @@ class PartDesignTools:
             flip_note = " (direction auto-flipped to reach material)" if flipped else ""
             return (
                 f"Pocket '{pocket.Name}' created: {depth} mm deep{flip_note}. "
-                f"Removed {removed:.1f} mm3 ({before:.1f} -> {after:.1f})."
+                f"Removed {removed:.1f} mm3 ({before:.1f} -> {after:.1f}).{rebuild_warning}"
             )
         return (
             f"Pocket created: {depth} mm deep. Feature: '{pocket.Name}' "
-            "(volume verification unavailable on this installation)."
+            f"(volume verification unavailable on this installation).{rebuild_warning}"
         )
 
     def _shaft(self, args: dict[str, Any]) -> str:
@@ -923,7 +977,8 @@ class PartDesignTools:
         angle = args.get("angle", 360)
 
         # V5-6R2020: see _pad - the sketch's owning body must be in-work.
-        _force_solid_inwork(part, sketch)
+        body = _force_solid_inwork(part, sketch) or body
+        before = self._body_volume_mm3(part, body)
         shaft = sf.AddNewShaft(sketch)
         # V5-6R2020: drive the revolution axis from the sketch's own reference
         # frame (AbsoluteAxis.VDirection); a drawn-line axis raises E_FAIL and
@@ -939,12 +994,10 @@ class PartDesignTools:
                 f"{angle} degrees. Delete it with catia_delete_feature before retrying."
             )
 
-        try:
-            part.UpdateObject(shaft)
-        except Exception:
-            part.Update()
-        self.conn.refresh_display()
-        return f"Shaft (revolution) created: {angle}°. Feature: '{shaft.Name}'"
+        note = self._update_created(
+            part, shaft, "the shaft", body=body, before=before, sketch_name=str(sketch.Name)
+        )
+        return f"Shaft (revolution) created: {angle}°. Feature: '{shaft.Name}'.{note}"
 
     def _groove(self, args: dict[str, Any]) -> str:
         self.conn.ensure_connected()
@@ -956,7 +1009,8 @@ class PartDesignTools:
         angle = args.get("angle", 360)
 
         # V5-6R2020: see _pad - the sketch's owning body must be in-work.
-        _force_solid_inwork(part, sketch)
+        body = _force_solid_inwork(part, sketch) or body
+        before = self._body_volume_mm3(part, body)
         groove = sf.AddNewGroove(sketch)
         # V5-6R2020: revolution axis from the sketch's AbsoluteAxis.VDirection
         # (see _shaft); FirstAngle through the parameter-object fallback.
@@ -969,15 +1023,108 @@ class PartDesignTools:
                 f"{angle} degrees. Delete it with catia_delete_feature before retrying."
             )
 
+        note = self._update_created(
+            part, groove, "the groove", body=body, before=before, sketch_name=str(sketch.Name)
+        )
+        return f"Groove (revolution cut) created: {angle}°. Feature: '{groove.Name}'.{note}"
+
+    def _volume_note(self, part: Any, body: Any, before: float | None) -> str:
+        """Sentence comparing the solid volume before and after a feature."""
+        if body is None:
+            return ""
+        after = self._body_volume_mm3(part, body)
+        if after is None:
+            return ""
+        if before is None:
+            return f" Solid volume now {after:.1f} mm3."
+        delta = after - before
+        if abs(delta) <= max(1e-6, 1e-9 * abs(before)):
+            return (
+                f" WARNING FEATURE_NO_EFFECT: the solid volume did not change ({after:.1f} mm3);"
+                " check that the inputs touch the solid."
+            )
+        return f" Volume {before:.1f} -> {after:.1f} mm3 ({delta:+.1f})."
+
+    def _update_created(
+        self,
+        part: Any,
+        feature: Any,
+        label: str,
+        *,
+        body: Any = None,
+        before: float | None = None,
+        removable: bool = True,
+        sketch_name: str | None = None,
+    ) -> str:
+        """Rebuild a feature this call created; return the volume sentence.
+
+        When CATIA cannot compute it, a removable feature is deleted so it
+        does not leave the part in error, and FeatureUpdateError explains
+        what happened. Some releases reject UpdateObject on revolutions but
+        rebuild them with Part.Update, so that is tried before giving up.
+        """
+        warning = self._rebuild_created(
+            part, feature, label, body=body, removable=removable, sketch_name=sketch_name
+        )
+        # The first solid of an empty body is usually off screen: fit it once.
+        self.conn.refresh_display(reframe=before == 0.0)
+        return self._volume_note(part, body, before) + warning
+
+    def _rebuild_created(
+        self,
+        part: Any,
+        feature: Any,
+        label: str,
+        *,
+        body: Any = None,
+        removable: bool = True,
+        sketch_name: str | None = None,
+    ) -> str:
+        """UpdateObject a feature this call created, or remove it and raise.
+
+        Some releases reject UpdateObject on revolutions but rebuild them
+        with Part.Update, so that is tried next. Part.Update also fails when
+        an older feature is already in error: then the new feature is kept
+        if CATIA says it is up to date, with a warning instead of the blame.
+        Returns that warning ("" normally).
+        """
+        name = str(feature.Name)
         try:
-            part.UpdateObject(groove)
-        except Exception:
-            part.Update()
-        self.conn.refresh_display()
-        return f"Groove (revolution cut) created: {angle}°. Feature: '{groove.Name}'"
+            part.UpdateObject(feature)
+            return ""
+        except Exception as first:
+            failure: BaseException = first
+            try:
+                part.Update()
+            except Exception as whole:
+                if _is_up_to_date(part, feature) is True:
+                    return (
+                        f" WARNING: '{name}' is computed, but the part update failed "
+                        f"elsewhere ({_error_text(whole)}): another feature is in error."
+                    )
+            else:
+                if _is_up_to_date(part, feature) is not False:
+                    return ""
+            if removable:
+                cleanup = self._remove_created_feature(
+                    part, feature, body, sketch_name, what="failed feature"
+                )
+            else:
+                cleanup = (
+                    f"'{name}' stays in the tree in error: fix its inputs or delete it "
+                    "with catia_delete_feature (which also removes what it consumed)."
+                )
+            raise FeatureUpdateError(
+                f"CATIA could not compute {label} '{name}': {_error_text(failure)}. {cleanup}"
+            ) from first
 
     def _remove_created_feature(
-        self, part: Any, feature: Any, body: Any = None, sketch_name: str | None = None
+        self,
+        part: Any,
+        feature: Any,
+        body: Any = None,
+        sketch_name: str | None = None,
+        what: str = "empty feature",
     ) -> str:
         """Delete a feature this tool call has just created and that had no
         effect, so it does not stay in the tree. Only that feature is
@@ -992,7 +1139,7 @@ class PartDesignTools:
             sel.Delete()
         except Exception as e:
             return (
-                f"The empty feature '{name}' could not be removed ({e}); delete "
+                f"The {what} '{name}' could not be removed ({e}); delete "
                 "it with catia_delete_feature."
             )
         finally:
@@ -1005,7 +1152,7 @@ class PartDesignTools:
         except Exception:
             pass
         self.conn.refresh_display()
-        removed = f"The empty feature '{name}' was removed from the tree"
+        removed = f"The {what} '{name}' was removed from the tree"
         if not sketch_name:
             return removed + "."
         if _collection_contains_name(getattr(body, "Sketches", None), sketch_name):
@@ -1021,16 +1168,10 @@ class PartDesignTools:
         try:
             part.UpdateObject(feature)
         except Exception as e:
-            try:
-                selection = self.conn.hso
-                selection.Clear()
-                selection.Add(feature)
-                selection.Delete()
-            except Exception:
-                pass
-            raise RuntimeError(
-                f"CATIA rejected the feature (update failed) and it was "
-                f"removed from the tree: {e}"
+            name = str(feature.Name)
+            cleanup = self._remove_created_feature(part, feature, what="failed feature")
+            raise FeatureUpdateError(
+                f"CATIA could not compute '{name}': {_error_text(e)}. {cleanup}"
             ) from e
 
     def _topo_reference(self, kind: str, index: int) -> Any:
@@ -1082,15 +1223,15 @@ class PartDesignTools:
             target = part.CreateReferenceFromObject(self._get_last_shape())
             scope = "all edges of the last feature"
 
+        before = self._body_volume_mm3(part, body)
         fillet = sf.AddNewSolidEdgeFilletWithConstantRadius(
             target,
             1,       # catTangencyFilletEdgePropagation
             radius,
         )
 
-        part.UpdateObject(fillet)
-        self.conn.refresh_display()
-        return f"Fillet created: R{radius} mm on {scope}. Feature: '{fillet.Name}'"
+        note = self._update_created(part, fillet, "the fillet", body=body, before=before)
+        return f"Fillet created: R{radius} mm on {scope}. Feature: '{fillet.Name}'.{note}"
 
     def _chamfer(self, args: dict[str, Any]) -> str:
         self.conn.ensure_connected()
@@ -1110,6 +1251,7 @@ class PartDesignTools:
 
         # AddNewChamfer(iObjectToChamfer, iPropagation, iMode, iOrientation,
         #               iLength1, iLength2OrAngle) - 6 parameters.
+        before = self._body_volume_mm3(part, body)
         chamfer = sf.AddNewChamfer(
             target,
             1,       # catTangencyChamferPropagation
@@ -1119,9 +1261,11 @@ class PartDesignTools:
             angle,
         )
 
-        part.UpdateObject(chamfer)
-        self.conn.refresh_display()
-        return f"Chamfer created: {length} mm at {angle} deg on {scope}. Feature: '{chamfer.Name}'"
+        note = self._update_created(part, chamfer, "the chamfer", body=body, before=before)
+        return (
+            f"Chamfer created: {length} mm at {angle} deg on {scope}. "
+            f"Feature: '{chamfer.Name}'.{note}"
+        )
 
     def _hole(self, args: dict[str, Any]) -> str:
         self.conn.ensure_connected()
@@ -1134,10 +1278,11 @@ class PartDesignTools:
         depth = args["depth"]
 
         # V5-6R2020: see _pad - the sketch's owning body must be in-work.
-        _force_solid_inwork(part, sketch)
+        body = _force_solid_inwork(part, sketch) or body
         # AddNewHole takes a support FACE reference; the sketch-positioned
         # form is AddNewHoleFromSketch. Diameter is a read-only Length
         # parameter object whose .Value is assigned.
+        before = self._body_volume_mm3(part, body)
         hole = sf.AddNewHoleFromSketch(sketch, depth)
         hole.Diameter.Value = diameter
         hole.BottomType = 0  # catFlatBottom
@@ -1155,10 +1300,9 @@ class PartDesignTools:
             except Exception:
                 type_note = f" Type '{hole_type}' not applied (API rejected it); simple hole created."
 
-        try:
-            part.UpdateObject(hole)
-        except Exception:
-            part.Update()
+        note = self._update_created(
+            part, hole, "the hole", body=body, before=before, sketch_name=str(sketch.Name)
+        )
 
         if args.get("threaded", False):
             # V5-6R2020: threading a hole that has not materialized yet
@@ -1177,8 +1321,12 @@ class PartDesignTools:
                     "Inspect the hole in CATIA before continuing."
                 ) from error
             type_note += " Threaded."
+            note = self._volume_note(part, body, before)
         self.conn.refresh_display()
-        return f"Hole created: D{diameter} mm, depth {depth} mm. Feature: '{hole.Name}'.{type_note}"
+        return (
+            f"Hole created: D{diameter} mm, depth {depth} mm. "
+            f"Feature: '{hole.Name}'.{type_note}{note}"
+        )
 
     def _rect_pattern(self, args: dict[str, Any]) -> str:
         self.conn.ensure_connected()
@@ -1326,27 +1474,36 @@ class PartDesignTools:
         center = args.get("center") or [0.0, 0.0, 0.0]
         if len(center) != 3:
             raise ValueError("center must be [x, y, z] in mm")
-        # Field-proven precondition: AddNewCircPattern fails with 0x80020009
-        # when the patterned document itself contains GSD geometry.
-        try:
-            geosets = part.HybridBodies.Count
-        except Exception:
-            geosets = 0
-        if geosets:
-            raise RuntimeError(
-                "catia_circ_pattern cannot run on a part that contains "
-                "geometrical sets (GSD geometry): CATIA rejects the pattern "
-                "with 0x80020009 in that case. Remove the geometrical sets "
-                "or pattern a GSD-free part."
-            )
         self._get_last_shape(args.get("feature_name"))  # validate early
 
-        axis_ref, center_ref = self._mint_axis_reference(axis, center)
-        # Re-resolve after the donor round trip: the active document changed
-        # and came back.
-        part = self.conn.get_active_part()
+        if all(abs(float(c)) < 1e-9 for c in center):
+            # An axis through the origin is the normal of an origin plane: a
+            # Reference to that plane drives the pattern, also in parts with
+            # geometrical sets (field-checked on V5R20: XY plane, 4 copies).
+            plane = {"x": "PlaneYZ", "y": "PlaneZX", "z": "PlaneXY"}[axis]
+            axis_ref = part.CreateReferenceFromObject(getattr(part.OriginElements, plane))
+            center_ref = axis_ref
+        else:
+            # Field-proven precondition of the donor route: AddNewCircPattern
+            # fails with 0x80020009 when the patterned document itself
+            # contains GSD geometry.
+            try:
+                geosets = part.HybridBodies.Count
+            except Exception:
+                geosets = 0
+            if geosets:
+                raise RuntimeError(
+                    "A circular pattern around an axis that does not pass through the "
+                    "origin cannot run on a part that contains geometrical sets: CATIA "
+                    "rejects it with 0x80020009. Use center [0, 0, 0], or pattern a "
+                    "part without geometrical sets."
+                )
+            axis_ref, center_ref = self._mint_axis_reference(axis, center)
+            # Re-resolve after the donor round trip: the active document
+            # changed and came back.
+            part = self.conn.get_active_part()
+            sf = part.ShapeFactory
         body = self.conn.get_active_part_body()
-        sf = part.ShapeFactory
         feature = self._get_last_shape(args.get("feature_name"))
 
         before = self._body_volume_mm3(part, body)
@@ -1433,13 +1590,13 @@ class PartDesignTools:
         # AddNewMirror takes only the plane reference and mirrors the
         # body's existing shapes; per-feature mirroring is not expressible
         # through this API.
+        before = self._body_volume_mm3(part, body)
         mirror = sf.AddNewMirror(ref)
 
-        part.UpdateObject(mirror)
-        self.conn.refresh_display()
+        note = self._update_created(part, mirror, "the mirror", body=body, before=before)
         return (
             f"Mirror created about {plane_key.upper()} plane (mirrors the "
-            f"body's shapes). Feature: '{mirror.Name}'"
+            f"body's shapes). Feature: '{mirror.Name}'.{note}"
         )
 
     def _shell(self, args: dict[str, Any]) -> str:
@@ -1461,6 +1618,7 @@ class PartDesignTools:
             for f in faces
         ]
         # AddNewShell(iFaceToRemove, iInternalThickness, iExternalThickness)
+        before = self._body_volume_mm3(part, body)
         shell = sf.AddNewShell(refs[0], thickness, 0)
         skipped = []
         for extra, ref in zip(faces[1:], refs[1:]):
@@ -1469,12 +1627,11 @@ class PartDesignTools:
             except Exception:
                 skipped.append(extra)
 
-        part.UpdateObject(shell)
-        self.conn.refresh_display()
+        volume = self._update_created(part, shell, "the shell", body=body, before=before)
         note = f" (could not add: {', '.join(skipped)})" if skipped else ""
         return (
             f"Shell created: {thickness} mm wall, removed "
-            f"{len(faces) - len(skipped)} face(s){note}. Feature: '{shell.Name}'"
+            f"{len(faces) - len(skipped)} face(s){note}. Feature: '{shell.Name}'.{volume}"
         )
 
     def _draft(self, args: dict[str, Any]) -> str:
@@ -1505,15 +1662,15 @@ class PartDesignTools:
 
         # AddNewDraft(iFaceToDraft, iNeutral, iNeutralMode, iParting,
         #             iDirX, iDirY, iDirZ, iMode, iAngle, iMultiselectionMode)
+        before = self._body_volume_mm3(part, body)
         draft = sf.AddNewDraft(
             face_ref, neutral_ref, 0, parting_ref,
             direction[0], direction[1], direction[2],
             0, angle, 0,
         )
 
-        part.UpdateObject(draft)
-        self.conn.refresh_display()
-        return f"Draft created: {angle} deg on {face_name}. Feature: '{draft.Name}'"
+        note = self._update_created(part, draft, "the draft", body=body, before=before)
+        return f"Draft created: {angle} deg on {face_name}. Feature: '{draft.Name}'.{note}"
 
     def _thickness(self, args: dict[str, Any]) -> str:
         self.conn.ensure_connected()
@@ -1531,11 +1688,11 @@ class PartDesignTools:
         face_ref = self._topo_reference("Face", self._topo_index(face_name, "Face"))
 
         # AddNewThickness(iFaceToThicken, iOffset) - 2 parameters.
+        before = self._body_volume_mm3(part, body)
         thickness = sf.AddNewThickness(face_ref, offset)
 
-        part.UpdateObject(thickness)
-        self.conn.refresh_display()
-        return f"Thickness added: {offset} mm on {face_name}. Feature: '{thickness.Name}'"
+        note = self._update_created(part, thickness, "the thickness", body=body, before=before)
+        return f"Thickness added: {offset} mm on {face_name}. Feature: '{thickness.Name}'.{note}"
 
     def _split_solid(self, args: dict[str, Any]) -> str:
         """Split the active solid body with an origin plane or GSD surface."""
@@ -1556,13 +1713,14 @@ class PartDesignTools:
         ref = part.CreateReferenceFromObject(element)
 
         # ShapeFactory targets InWorkObject; switch off Geometrical Set if needed.
-        part.InWorkObject = self.conn.get_active_part_body()
+        body = self.conn.get_active_part_body()
+        part.InWorkObject = body
+        before = self._body_volume_mm3(part, body)
         split = sf.AddNewSplit(ref, side_map[keep_side])
-        part.UpdateObject(split)
-        self.conn.refresh_display()
+        note = self._update_created(part, split, "the split", body=body, before=before)
         return (
             f"Split created: solid split by '{element_name}', "
-            f"kept {keep_side} side. Feature: '{split.Name}'"
+            f"kept {keep_side} side. Feature: '{split.Name}'.{note}"
         )
 
     def _find_splitting_element(self, part: Any, name: str) -> Any:
@@ -1626,11 +1784,11 @@ class PartDesignTools:
             part.Update()
         except Exception as e:
             self.conn.refresh_display()
-            return (
-                f"Feature '{target}' deleted, but the part update failed "
-                f"afterwards ({e}): features that depended on it are now "
+            raise FeatureUpdateError(
+                f"Feature '{target}' WAS deleted (do not retry), but the part update failed "
+                f"afterwards ({_error_text(e)}): features that depended on it are now "
                 "in error. Fix or delete them too."
-            )
+            ) from e
         self.conn.refresh_display()
         return f"Feature '{target}' deleted."
 
@@ -1645,7 +1803,7 @@ class PartDesignTools:
             features.append({
                 "index": i,
                 "name": shape.Name,
-                "type": shape.Type if hasattr(shape, "Type") else "unknown",
+                "type": com_type_name(getattr(self.conn, "app", None), shape),
             })
 
         if not features:
@@ -1676,7 +1834,7 @@ class PartDesignTools:
             count = len(topology_references(self.conn.hso, body, "Face", solid_only=True))
             faces = [{"index": i, "name": f"Face.{i}"} for i in range(1, count + 1)]
         except Exception as e:
-            return f"Could not enumerate faces: {e}"
+            raise RuntimeError(f"Could not enumerate faces: {_error_text(e)}") from e
 
         if not faces:
             return "No faces found on the final shape"
@@ -1697,7 +1855,7 @@ class PartDesignTools:
             count = len(topology_references(self.conn.hso, body, "Edge", solid_only=True))
             edges = [{"index": i, "name": f"Edge.{i}"} for i in range(1, count + 1)]
         except Exception as e:
-            return f"Could not enumerate edges: {e}. Use CATIA selection to identify edge names."
+            raise RuntimeError(f"Could not enumerate edges: {_error_text(e)}") from e
 
         if not edges:
             return "No edges found on the active body"
@@ -1745,13 +1903,18 @@ class PartDesignTools:
 
         target_body, reference_body = self._resolve_boolean_bodies(args)
         part.InWorkObject = target_body
+        before = self._body_volume_mm3(part, target_body)
 
         feature = getattr(sf, method_name)(reference_body)
-        part.UpdateObject(feature)
-        self.conn.refresh_display()
+        # Not removed on failure: deleting a Boolean also deletes the body it
+        # consumed, which this call did not create.
+        note = self._update_created(
+            part, feature, f"Boolean {op_label}", body=target_body, before=before,
+            removable=False,
+        )
         return (
             f"Boolean {op_label} created: '{feature.Name}' "
-            f"({reference_body.Name} {op_label.lower()} into {target_body.Name})."
+            f"({reference_body.Name} {op_label.lower()} into {target_body.Name}).{note}"
         )
 
     def _create_body(self, args: dict[str, Any]) -> str:
@@ -1764,6 +1927,7 @@ class PartDesignTools:
             new_body.Name = args["name"]
 
         part.InWorkObject = new_body
+        self._remember_body(part, new_body)
         part.UpdateObject(new_body)
         self.conn.refresh_display()
         return (
@@ -1778,8 +1942,14 @@ class PartDesignTools:
         target = self._find_body_by_name(part, args["body_name"], role="Body")
 
         part.InWorkObject = target
+        self._remember_body(part, target)
         self.conn.refresh_display()
         return f"Active InWorkObject set to Part Design Body '{target.Name}'."
+
+    def _remember_body(self, part: Any, body: Any) -> None:
+        remember = getattr(self.conn, "remember_active_body", None)
+        if remember is not None:
+            remember(part, body)
 
     def _list_bodies(self) -> str:
         """List all Part Design Bodies with feature counts and active status."""

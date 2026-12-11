@@ -48,6 +48,14 @@ This MCP server exposes **113 tools** that let an AI agent:
   (proven there for GetPlane; GetCOG and GetPoint use the same route and
   the same mm coordinate convention). The inertia matrix (Inertia object)
   and the vertex-sweep bounding box await live confirmation.
+  Live-checked on R20 through the live suite: relative component moves
+  (`Move.Apply`, column-major rotation), component positions, new CATPart
+  components, part numbers as document names, DMU Kinematics revolute
+  joints driven by an angle command, circular patterns around an origin
+  axis in parts with geometrical sets, symmetric pads (length on each
+  side). **Never measure an empty body on R20**: the measurement fails and
+  every later measurement of that body fails too, even after features are
+  added; the tools skip or refuse it.
 - **V5R21 (2011)**: connection, diagnostics, parameters, views, screenshots
   and saving confirmed through the server, with no cache issue (issue #18).
   On this release, sketch point coordinates cannot be read through late
@@ -292,7 +300,11 @@ If CATIA V5 is not running, tools return `CATIA_NOT_RUNNING`. Only `catia_connec
 the MCP protocol: it builds new, unsaved test parts, checks volumes, topology
 counts, parameters, exports and the read-only server against hand-computed
 values, closes only the documents it created (without saving) and verifies the
-open-document list is unchanged.
+open-document list is unchanged. Scenarios: `agent_interface`, `box`,
+`export`, `features` (naming, symmetric pad, feature types, circular
+pattern, a fillet CATIA cannot compute), `assembly` (new part components,
+moves read back) and `kinematics` (revolute joint, idempotent per pair,
+driven); pick some with `--only`.
 
 ## Usage Examples
 

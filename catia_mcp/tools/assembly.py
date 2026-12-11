@@ -7,9 +7,49 @@ Contact, Offset, Angle), move components, and manage the product tree.
 from __future__ import annotations
 
 import json
+import math
+import os
 from typing import Any
 
 from catia_mcp.connection import CATIAConnection
+
+# Product.Position.GetComponents fills a caller array, which late-bound
+# Python cannot pass by reference; VBScript through Evaluate can.
+_VBS_POSITION = (
+    "Function catia_mcp_position(oProduct)\n"
+    "    Dim c(11)\n"
+    "    oProduct.Position.GetComponents c\n"
+    "    catia_mcp_position = c\n"
+    "End Function\n"
+)
+
+
+def rotation_matrix(rx_deg: float, ry_deg: float, rz_deg: float) -> list[list[float]]:
+    """R = Rz * Ry * Rx (rotate about X first, then Y, then Z; fixed axes)."""
+    rx, ry, rz = (math.radians(a) for a in (rx_deg, ry_deg, rz_deg))
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    return [
+        [cy * cz, cz * sx * sy - cx * sz, sx * sz + cx * cz * sy],
+        [cy * sz, cx * cz + sx * sy * sz, cx * sy * sz - cz * sx],
+        [-sy, cy * sx, cx * cy],
+    ]
+
+
+def move_components(
+    tx: float, ty: float, tz: float, rx: float, ry: float, rz: float
+) -> list[float]:
+    """The 12 values Move.Apply takes: rotation column by column, then translation.
+
+    CATIA stores the 3x3 block column-major: the first three values are the
+    image of the X axis. Field-checked on V5R20: [0,1,0,-1,0,0,0,0,1,0,0,0]
+    turned a component at (10,20,30) into (-20,10,30), +90 deg about Z.
+    """
+    r = rotation_matrix(rx, ry, rz)
+    values = [r[row][col] for col in range(3) for row in range(3)]
+    values = [0.0 if abs(v) < 1e-12 else v for v in values]
+    return values + [float(tx), float(ty), float(tz)]
 
 
 class AssemblyTools:
@@ -167,8 +207,10 @@ class AssemblyTools:
             {
                 "name": "catia_move_component",
                 "description": (
-                    "Move a component by translation and/or rotation. "
-                    "Translation in mm, rotation in degrees."
+                    "Move a component relative to where it is now: first rotate it about the "
+                    "assembly's origin axes (X, then Y, then Z; degrees), then translate it "
+                    "(mm, assembly axes). Constraints may pull it back on the next update; "
+                    "read the result with catia_list_components."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -229,22 +271,52 @@ class AssemblyTools:
                 raise ValueError(f"Unknown assembly tool: {tool_name}")
 
     def _add_component(self, file_path: str) -> str:
+        path = os.path.abspath(file_path)
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"No such file: {path}")
         product = self.conn.get_active_product()
         products = product.Products
-        component = products.AddComponentsFromFiles(
-            [file_path], "All"
-        )
+        before = products.Count
+        products.AddComponentsFromFiles([path], "All")
+        added = products.Count - before
+        if added <= 0:
+            raise RuntimeError(
+                f"CATIA did not add a component from {path} (it may not be a "
+                "CATPart/CATProduct, or it could not be loaded)."
+            )
+        names = [str(products.Item(i).Name) for i in range(before + 1, products.Count + 1)]
         self.conn.refresh_display()
-        return f"Component added from: {file_path}"
+        return f"Added {added} component(s) from {path}: {', '.join(names)} (at the origin)."
+
+    def _unique_part_number(self, base: str) -> str:
+        taken = set()
+        docs = self.conn.documents
+        for i in range(1, docs.Count + 1):
+            name = str(docs.Item(i).Name)
+            taken.add(name.rsplit(".", 1)[0] if "." in name else name)
+        if base not in taken:
+            return base
+        n = 2
+        while f"{base}{n}" in taken:
+            n += 1
+        return f"{base}{n}"
 
     def _add_new_part(self, name: str | None = None) -> str:
         product = self.conn.get_active_product()
         products = product.Products
-        new_product = products.AddNewProduct("Part")
-        if name:
-            new_product.Name = name
+        part_number = name or self._unique_part_number("Part")
+        before = products.Count
+        # AddNewProduct("Part") makes a sub-product, not a part. AddNewComponent
+        # creates a CATPart document under the assembly (field-checked V5R20).
+        component = products.AddNewComponent("Part", part_number)
+        if products.Count != before + 1:
+            raise RuntimeError("CATIA did not add the new part to the assembly.")
         self.conn.refresh_display()
-        return f"New Part component created in assembly: '{new_product.Name}'"
+        return (
+            f"New Part component '{component.Name}' (part number "
+            f"'{component.PartNumber}') created in the assembly; it is an unsaved "
+            "CATPart document (see catia_list_documents)."
+        )
 
     # CatConstraintType (same enum as the sketcher): Reference (fix) = 0,
     # Distance (offset) = 1, On (coincidence) = 2, Angle = 6.
@@ -252,6 +324,7 @@ class AssemblyTools:
     _CST_OFFSET = 1
     _CST_COINCIDENCE = 2
     _CST_ANGLE = 6
+    _CST_NAMES = {0: "fix", 1: "offset", 2: "coincidence", 6: "angle"}
 
     @staticmethod
     def _element_reference(product: Any, component_name: str, element: str) -> Any:
@@ -368,62 +441,53 @@ class AssemblyTools:
             f"'{args['component2']}' ({args['element2']}).{note}"
         )
 
+    def _position(self, component: Any) -> list[float]:
+        raw = self.conn.app.SystemService.Evaluate(
+            _VBS_POSITION, 0, "catia_mcp_position", [component]
+        )
+        values = [float(v) for v in raw]
+        if len(values) != 12:
+            raise RuntimeError(f"Position returned {len(values)} values, expected 12")
+        return values
+
+    @staticmethod
+    def _position_dict(m: list[float]) -> dict[str, Any]:
+        def r(v: float) -> float:
+            return round(v, 4) + 0.0
+
+        return {
+            "origin": {"x": r(m[9]), "y": r(m[10]), "z": r(m[11])},
+            "x_axis": [r(v) for v in m[0:3]],
+            "y_axis": [r(v) for v in m[3:6]],
+            "z_axis": [r(v) for v in m[6:9]],
+        }
+
     def _move_component(self, args: dict[str, Any]) -> str:
-        import math
         product = self.conn.get_active_product()
-        component = product.Products.Item(args["component_name"])
-
-        # Get the current position matrix (4x3 = 12 values in CATIA)
-        position = component.Position
-        matrix = [0.0] * 12
-        position.GetComponents(matrix)
-
-        # Apply translation (values 9, 10, 11 are tx, ty, tz)
-        matrix[9] += args.get("tx", 0)
-        matrix[10] += args.get("ty", 0)
-        matrix[11] += args.get("tz", 0)
-
-        # Apply rotations if specified (simplified: sequential Euler rotations)
-        rx = math.radians(args.get("rx", 0))
-        ry = math.radians(args.get("ry", 0))
-        rz = math.radians(args.get("rz", 0))
-
-        if rx != 0 or ry != 0 or rz != 0:
-            # Build rotation matrix (Rz * Ry * Rx convention)
-            cx, sx = math.cos(rx), math.sin(rx)
-            cy, sy = math.cos(ry), math.sin(ry)
-            cz, sz = math.cos(rz), math.sin(rz)
-
-            # Rotation matrix components
-            r00 = cy * cz
-            r01 = cz * sx * sy - cx * sz
-            r02 = sx * sz + cx * cz * sy
-            r10 = cy * sz
-            r11 = cx * cz + sx * sy * sz
-            r12 = cx * sy * sz - cz * sx
-            r20 = -sy
-            r21 = cy * sx
-            r22 = cx * cy
-
-            # Apply to current rotation (first 9 elements)
-            old = matrix[:9]
-            matrix[0] = r00 * old[0] + r01 * old[3] + r02 * old[6]
-            matrix[1] = r00 * old[1] + r01 * old[4] + r02 * old[7]
-            matrix[2] = r00 * old[2] + r01 * old[5] + r02 * old[8]
-            matrix[3] = r10 * old[0] + r11 * old[3] + r12 * old[6]
-            matrix[4] = r10 * old[1] + r11 * old[4] + r12 * old[7]
-            matrix[5] = r10 * old[2] + r11 * old[5] + r12 * old[8]
-            matrix[6] = r20 * old[0] + r21 * old[3] + r22 * old[6]
-            matrix[7] = r20 * old[1] + r21 * old[4] + r22 * old[7]
-            matrix[8] = r20 * old[2] + r21 * old[5] + r22 * old[8]
-
-        position.SetComponents(matrix)
+        name = args["component_name"]
+        try:
+            component = product.Products.Item(name)
+        except Exception as error:
+            raise ValueError(
+                f"No component named '{name}' in the active assembly; "
+                "see catia_list_components."
+            ) from error
+        values = move_components(
+            args.get("tx", 0), args.get("ty", 0), args.get("tz", 0),
+            args.get("rx", 0), args.get("ry", 0), args.get("rz", 0),
+        )
+        component.Move.Apply(values)
         self.conn.refresh_display()
-
+        # The move is done and is relative: never fail after this point, or a
+        # retry would move the component twice.
+        try:
+            after = json.dumps(self._position_dict(self._position(component)))
+        except Exception as error:
+            after = f"unavailable ({error}); read it with catia_list_components"
         return (
-            f"Component '{args['component_name']}' moved: "
-            f"T=({args.get('tx', 0)}, {args.get('ty', 0)}, {args.get('tz', 0)}) mm, "
-            f"R=({args.get('rx', 0)}, {args.get('ry', 0)}, {args.get('rz', 0)})°"
+            f"Component '{name}' moved by T=({args.get('tx', 0)}, {args.get('ty', 0)}, "
+            f"{args.get('tz', 0)}) mm, R=({args.get('rx', 0)}, {args.get('ry', 0)}, "
+            f"{args.get('rz', 0)}) deg. New position: {after}"
         )
 
     def _list_components(self) -> str:
@@ -433,21 +497,15 @@ class AssemblyTools:
         components = []
         for i in range(1, products.Count + 1):
             comp = products.Item(i)
-            pos = comp.Position
-            matrix = [0.0] * 12
             try:
-                pos.GetComponents(matrix)
-            except Exception:
-                pass
+                position: Any = self._position_dict(self._position(comp))
+            except Exception as error:
+                position = f"unavailable: {error}"
             components.append({
                 "index": i,
                 "name": comp.Name,
                 "part_number": comp.PartNumber,
-                "position": {
-                    "x": round(matrix[9], 3),
-                    "y": round(matrix[10], 3),
-                    "z": round(matrix[11], 3),
-                },
+                "position": position,
             })
 
         if not components:
@@ -461,11 +519,12 @@ class AssemblyTools:
         cst_list = []
         for i in range(1, constraints.Count + 1):
             cst = constraints.Item(i)
-            info = {
-                "index": i,
-                "name": cst.Name,
-                "type": cst.Type if hasattr(cst, "Type") else "unknown",
-            }
+            try:
+                kind = int(cst.Type)
+                kind_name = self._CST_NAMES.get(kind, f"type {kind}")
+            except Exception:
+                kind_name = "unknown"
+            info = {"index": i, "name": cst.Name, "type": kind_name}
             try:
                 info["status"] = "resolved" if cst.Status == 0 else "broken"
             except Exception:

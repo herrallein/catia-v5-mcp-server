@@ -137,7 +137,7 @@ def test_pad_targets_second_body_when_its_sketch_is_in_work():
     part.ShapeFactory = FakeShapeFactory()
     part.UpdateObject = lambda obj: None
     conn.ensure_connected = lambda: None  # type: ignore[method-assign]
-    conn.refresh_display = lambda: None  # type: ignore[method-assign]
+    conn.refresh_display = lambda **_: None  # type: ignore[method-assign]
 
     tools = PartDesignTools(conn)
     out = tools._pad({"height": 15.0})
