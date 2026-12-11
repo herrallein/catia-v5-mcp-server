@@ -14,7 +14,7 @@ The first open-source MCP server for CATIA V5. Drive parametric CAD modeling, me
 
 ## What it does
 
-This MCP server exposes **111 tools** that let an AI agent:
+This MCP server exposes **113 tools** that let an AI agent:
 
 - **Create and manage documents** — new Part, Product (assembly), open, save, close
 - **2D Sketching** — lines, rectangles, circles, arcs, splines, points, constraints
@@ -253,14 +253,46 @@ the open internet. Full setup and client configurations:
 For evaluations, audits or data extraction, start the server with
 `--read-only` (or `CATIA_MCP_READ_ONLY=1`). Only inspection and measurement
 tools are exposed: documents can be opened and read, nothing can be created,
-modified, saved or exported. See [SECURITY.md](SECURITY.md) for the network
-behaviour, data flows and the hash-pinned dependency lock file.
+modified, saved or exported, and CATIA is never started by the server. See
+[SECURITY.md](SECURITY.md) for the network behaviour, data flows and the
+hash-pinned dependency lock file.
+
+### What the agent sees
+
+- **Server instructions** (sent at initialization) explain the active-document
+  model, the sketch → pad workflow, `Face.N` renumbering, units and the error
+  codes. Every tool carries a title and MCP annotations (`readOnlyHint`,
+  `destructiveHint`, `idempotentHint`, `openWorldHint=false`); input schemas
+  are closed (`additionalProperties: false`), so a misspelt argument is an
+  `INVALID_ARGUMENT` error instead of being ignored.
+- **Error codes**: `INVALID_ARGUMENT`, `FILE_NOT_FOUND`, `FILE_EXISTS`,
+  `CATIA_NOT_RUNNING`, `CATIA_BUSY_OR_BLOCKED`, `COM_ERROR` (with the CATIA
+  description, source and HRESULT), `UNSUPPORTED_CAPABILITY`, `INTERNAL_ERROR`,
+  `OPERATION_FAILED`, `READ_ONLY_MODE`.
+- **Time limit**: a call that does not finish within `CATIA_MCP_CALL_TIMEOUT`
+  seconds (default 100, `0` = none) returns `CATIA_BUSY_OR_BLOCKED`; a call
+  still waiting in the queue at that point is dropped and never reaches
+  CATIA. `catia_status` reports the running call without touching COM.
+- **Files**: save, export and screenshot refuse to replace an existing file
+  unless `overwrite=true`; CATIA file dialogs are suppressed during the write
+  and the old file is restored if writing fails. `.png` screenshots are real
+  PNG files.
+- **Log**: `%LOCALAPPDATA%\catia-mcp\catia_mcp.log` (rotating, 5 MB × 3), or
+  `CATIA_MCP_LOG`.
 
 ### 4. Start CATIA V5
 
 Make sure CATIA V5 is running before asking your agent to interact with it. The server will automatically connect to the running instance.
 
-If CATIA V5 is not running, the server will attempt to launch it (requires CATIA to be registered as COM server: `cnext.exe /regserver`).
+If CATIA V5 is not running, tools return `CATIA_NOT_RUNNING`. Only `catia_connect` with `launch=true` starts CATIA (not in read-only mode; requires CATIA to be registered as COM server: `cnext.exe /regserver`).
+
+### Live regression suite
+
+`python scripts/live_suite.py --out C:/temp/live` drives a running CATIA through
+the MCP protocol: it builds new, unsaved test parts, checks volumes, topology
+counts, parameters, exports and the read-only server against hand-computed
+values, closes only the documents it created (without saving) and verifies the
+open-document list is unchanged.
 
 ## Usage Examples
 

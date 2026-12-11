@@ -6,8 +6,11 @@ import argparse
 import asyncio
 import json
 import logging
+import logging.handlers
 import os
 import sys
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -16,6 +19,14 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, TextContent, Tool
 
+from catia_mcp.agent_meta import (
+    INSTRUCTIONS,
+    READ_ONLY_TOOLS,
+    STATUS_DEFINITION,
+    STATUS_TOOL,
+    classify_error,
+    finalize_definition,
+)
 from catia_mcp.connection import CATIAConnection
 from catia_mcp.results import operation_result
 from catia_mcp.tools.assembly import AssemblyTools
@@ -24,24 +35,91 @@ from catia_mcp.tools.document import DocumentTools
 from catia_mcp.tools.drawing import DraftingTools
 from catia_mcp.tools.export import ExportTools
 from catia_mcp.tools.gsd import GSDTools
-from catia_mcp.tools.knowledge import KnowledgeTools
 from catia_mcp.tools.kinematics import KinematicsTools
+from catia_mcp.tools.knowledge import KnowledgeTools
 from catia_mcp.tools.measurement import MeasurementTools
 from catia_mcp.tools.part_design import PartDesignTools
 from catia_mcp.tools.sketcher import SketcherTools
 
+__all__ = ["CATIAMCPServer", "READ_ONLY_TOOLS", "main", "parse_args"]
+
+DEFAULT_CALL_TIMEOUT_S = 100.0
+LOG_ARGUMENT_CHARS = 300
+
+
+def log_path() -> str:
+    """Log file: CATIA_MCP_LOG, else %LOCALAPPDATA%\\catia-mcp\\catia_mcp.log."""
+    configured = os.environ.get("CATIA_MCP_LOG", "").strip()
+    if configured:
+        return configured
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "catia-mcp", "catia_mcp.log")
+
+
+def _log_handlers() -> list[logging.Handler]:
+    handlers: list[logging.Handler] = [logging.StreamHandler(sys.stderr)]
+    try:
+        path = log_path()
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        handlers.insert(
+            0,
+            logging.handlers.RotatingFileHandler(
+                path, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
+            ),
+        )
+    except OSError:
+        pass  # an unwritable log location must not stop the server
+    return handlers
+
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
-    handlers=[
-        logging.FileHandler(
-            os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "catia_mcp.log"),
-            encoding="utf-8",
-        ),
-        logging.StreamHandler(sys.stderr),
-    ],
+    handlers=_log_handlers(),
 )
 logger = logging.getLogger("catia_mcp")
+
+
+def call_timeout_from_env() -> float:
+    raw = os.environ.get("CATIA_MCP_CALL_TIMEOUT", "").strip()
+    if not raw:
+        return DEFAULT_CALL_TIMEOUT_S
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return DEFAULT_CALL_TIMEOUT_S
+
+
+def _preview(arguments: dict[str, Any]) -> str:
+    text = json.dumps(arguments, ensure_ascii=False, default=str)
+    if len(text) > LOG_ARGUMENT_CHARS:
+        text = text[:LOG_ARGUMENT_CHARS] + "..."
+    return text
+
+
+class _Ticket:
+    """One submitted call: lets a timed-out call that has not started be dropped."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.lock = threading.Lock()
+        self.started = False
+        self.abandoned = False
+
+    def start(self) -> bool:
+        with self.lock:
+            if self.abandoned:
+                return False
+            self.started = True
+            return True
+
+    def abandon(self) -> bool:
+        """Mark the call as dropped; False when it already started."""
+        with self.lock:
+            if self.started:
+                return False
+            self.abandoned = True
+            return True
 
 
 def structured_result(data: dict[str, Any]) -> CallToolResult:
@@ -71,42 +149,16 @@ def failure(
     )
 
 
-# Tools exposed in read-only mode: they inspect and measure, and never create,
-# modify, save or export anything. catia_open_document is included because
-# reading a model requires opening it; closing and saving are not.
-READ_ONLY_TOOLS = frozenset(
-    {
-        "catia_connect",
-        "catia_disconnect",
-        "catia_diagnose",
-        "catia_open_document",
-        "catia_list_documents",
-        "catia_get_active_document_info",
-        "catia_get_parameters",
-        "catia_get_inertia",
-        "catia_get_bounding_box",
-        "catia_get_element_info",
-        "catia_measure_distance",
-        "catia_list_features",
-        "catia_list_bodies",
-        "catia_list_faces",
-        "catia_list_edges",
-        "catia_list_relations",
-        "catia_list_components",
-        "catia_list_constraints",
-        "catia_gsd_list_elements",
-        "catia_sketch_get_geometry",
-        "catia_drawing_list_view_geometry",
-        "catia_kin_get_mechanism_info",
-    }
-)
-
-
 class CATIAMCPServer:
-    def __init__(self, read_only: bool = False) -> None:
+    def __init__(self, read_only: bool = False, call_timeout: float | None = None) -> None:
         self.read_only = read_only
-        self.server = Server("catia-v5-mcp")
+        self.call_timeout = call_timeout_from_env() if call_timeout is None else call_timeout
+        self.server = Server("catia-v5-mcp", instructions=INSTRUCTIONS)
         self.connection = CATIAConnection()
+        # Read-only clients may attach to a running CATIA but never start one.
+        self.connection.allow_launch = not read_only
+        self._current: tuple[str, float] | None = None
+        self._inflight = 0
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="catia-sta")
         self.document_tools = DocumentTools(self.connection)
         self.sketcher_tools = SketcherTools(self.connection)
@@ -134,42 +186,115 @@ class CATIAMCPServer:
         ]
         self._tool_router: dict[str, Any] = {}
         self._schemas: dict[str, dict] = {}
-        for module in self._tool_modules:
-            for definition in module.get_tool_definitions():
+        self._definitions: list[dict[str, Any]] = []
+        sources = [(module, module.get_tool_definitions()) for module in self._tool_modules]
+        sources.insert(0, (None, [STATUS_DEFINITION]))
+        seen: set[str] = set()
+        for module, definitions in sources:
+            for raw_definition in definitions:
+                definition = finalize_definition(raw_definition)
                 name = definition["name"]
-                if name in self._tool_router:
+                if name in seen:
                     raise ValueError(f"Duplicate tool: {name}")
+                seen.add(name)
                 if read_only and name not in READ_ONLY_TOOLS:
                     continue
                 self._tool_router[name] = module
                 self._schemas[name] = definition["inputSchema"]
+                self._definitions.append(definition)
         self._setup_handlers()
 
     def _setup_handlers(self) -> None:
         @self.server.list_tools()
         async def handle_list_tools() -> list[Tool]:
-            return [
-                Tool(**definition)
-                for module in self._tool_modules
-                for definition in module.get_tool_definitions()
-                if definition["name"] in self._tool_router
-            ]
+            return [Tool(**definition) for definition in self._definitions]
 
         @self.server.call_tool(validate_input=False)
         async def handle_call_tool(name: str, arguments: dict[str, Any] | None) -> CallToolResult:
             return await self.call_tool(name, arguments or {})
 
-    async def call_tool(self, name: str, arguments: dict[str, Any]) -> CallToolResult:
-        future = asyncio.get_running_loop().run_in_executor(
-            self._executor, self._execute_tool, name, arguments
-        )
-        try:
-            return await asyncio.shield(future)
-        except asyncio.CancelledError:
-            future.add_done_callback(
-                lambda completed: completed.exception() if not completed.cancelled() else None
+    def status(self) -> dict[str, Any]:
+        """Server state read without the STA worker (never touches COM)."""
+        current = self._current
+        busy = current is not None
+        return {
+            "read_only": self.read_only,
+            "worker_busy": busy,
+            "current_tool": current[0] if busy else None,
+            "running_for_s": round(time.monotonic() - current[1], 1) if busy else 0.0,
+            "queued_calls": max(0, self._inflight - (1 if busy else 0)),
+            "connection_cached": self.connection.app is not None,
+            "call_timeout_s": self.call_timeout,
+            "tool_count": len(self._tool_router),
+        }
+
+    def _status_result(self) -> CallToolResult:
+        data = self.status()
+        if data["worker_busy"]:
+            message = (
+                f"Busy: {data['current_tool']} has been running for {data['running_for_s']} s"
+                f" ({data['queued_calls']} call(s) waiting)."
             )
+        else:
+            message = "Idle: no CATIA call is running."
+        return structured_result(
+            operation_result(
+                tool=STATUS_TOOL, ok=True, code="OK", message=message, data=data, modified=False
+            )
+        )
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> CallToolResult:
+        if name == STATUS_TOOL and name in self._tool_router:
+            return self._status_result()
+        ticket = _Ticket(name)
+        loop = asyncio.get_running_loop()
+        future = loop.run_in_executor(self._executor, self._run_ticket, ticket, arguments)
+        self._inflight += 1
+
+        def finished(completed: Any) -> None:
+            self._inflight -= 1
+            if not completed.cancelled():
+                completed.exception()  # consume, so an abandoned failure is not reported
+
+        future.add_done_callback(finished)
+        try:
+            if self.call_timeout > 0:
+                return await asyncio.wait_for(asyncio.shield(future), self.call_timeout)
+            return await asyncio.shield(future)
+        except asyncio.TimeoutError:
+            return self._timeout_result(ticket)
+        except asyncio.CancelledError:
+            ticket.abandon()
             raise
+
+    def _timeout_result(self, ticket: _Ticket) -> CallToolResult:
+        status = self.status()
+        if ticket.abandon():
+            message = (
+                f"{ticket.name} was NOT run: CATIA did not finish the previous call "
+                f"({status['current_tool']}, running for {status['running_for_s']} s) within "
+                f"{self.call_timeout:g} s. A dialog may be open in CATIA. Ask the user to close "
+                "it, then check catia_status before retrying."
+            )
+            modified: bool | None = False
+        else:
+            message = (
+                f"{ticket.name} did not finish within {self.call_timeout:g} s and keeps running "
+                "inside CATIA; its effect is unknown. A dialog may be open in CATIA. Ask the "
+                "user to close it, wait until catia_status reports idle, then inspect the model "
+                "before retrying."
+            )
+            modified = False if ticket.name in READ_ONLY_TOOLS else None
+        return failure("CATIA_BUSY_OR_BLOCKED", message, "execute", modified, ticket.name)
+
+    def _run_ticket(self, ticket: _Ticket, arguments: dict[str, Any]) -> CallToolResult | None:
+        if not ticket.start():
+            return None  # timed out or cancelled while queued: never touch CATIA
+        self._current = (ticket.name, time.monotonic())
+        try:
+            return self._execute_tool(ticket.name, arguments)
+        finally:
+            self._current = None
 
     def _execute_tool(self, name: str, arguments: dict[str, Any]) -> CallToolResult:
         module = self._tool_router.get(name)
@@ -188,7 +313,7 @@ class CATIAMCPServer:
             validate(arguments, self._schemas[name])
         except ValidationError as error:
             return failure("INVALID_ARGUMENT", error.message, "validate", False, name)
-        logger.info("Tool call: %s(%s)", name, arguments)
+        logger.info("Tool call: %s(%s)", name, _preview(arguments))
         stage = "connect"
         try:
             if name not in {"catia_connect", "catia_disconnect"}:
@@ -202,18 +327,9 @@ class CATIAMCPServer:
             return CallToolResult(content=[TextContent(type="text", text=result)])
         except Exception as error:
             logger.exception("Tool failed: %s: %s", name, error)  # noqa: TRY401 -- log preview includes the error message
-            code = "UNSUPPORTED_CAPABILITY" if isinstance(error, AttributeError) else "COM_ERROR"
-            message = str(error)
-            if code == "UNSUPPORTED_CAPABILITY":
-                message = (
-                    f"UNSUPPORTED_CAPABILITY in {name}: the required CATIA automation API "
-                    f"did not resolve ({error}). The API may be absent from this CATIA release, "
-                    "or a stale pywin32 gen_py cache may be blocking resolution. Clearing caches "
-                    "cannot add an absent API. For a stale cache, close CATIA and the server, "
-                    "delete the %TEMP%\\gen_py folder, restart and retry once. A missing "
-                    "workbench licence can also lock methods. Run catia_diagnose for details."
-                )
-            return failure(code, message, stage, False if stage == "connect" else None, name)
+            code, message = classify_error(error, name)
+            unchanged = stage == "connect" or name in READ_ONLY_TOOLS
+            return failure(code, message, stage, False if unchanged else None, name)
 
     async def close(self) -> None:
         try:

@@ -7,7 +7,11 @@ Supports connecting to a running instance or launching a new one.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
+
+from catia_mcp.agent_meta import CATIANotRunningError
 
 logger = logging.getLogger("catia_mcp")
 
@@ -88,6 +92,21 @@ class CATIAConnection:
     def __init__(self) -> None:
         self.app: Any | None = None
         self._initialized_com = False
+        # Launching CATIA takes minutes and must be asked for explicitly;
+        # the read-only server turns it off completely.
+        self.allow_launch = True
+        self._reset_listeners: list[Callable[[], None]] = []
+
+    def add_reset_listener(self, listener: Callable[[], None]) -> None:
+        """Call *listener* whenever cached COM handles become invalid."""
+        self._reset_listeners.append(listener)
+
+    def _notify_reset(self) -> None:
+        for listener in self._reset_listeners:
+            try:
+                listener()
+            except Exception:
+                logger.exception("Reset listener failed")
 
     @property
     def is_connected(self) -> bool:
@@ -99,11 +118,33 @@ class CATIAConnection:
             _ = self.app.Caption
             return True
         except Exception:
+            # Can be transient (CATIA busy): drop only the application handle.
+            # Sketch and geoset handles stay; they are cleared on disconnect
+            # or when a new CATIA is launched.
             self.app = None
             return False
 
-    def connect(self) -> str:
-        """Connect to CATIA V5. Tries running instance first, then launches new one.
+    @contextmanager
+    def file_alerts_off(self) -> Iterator[None]:
+        """Suppress CATIA file dialogs (overwrite, read-only) that would block COM."""
+        app = self.app
+        previous = None
+        try:
+            previous = app.DisplayFileAlerts
+            app.DisplayFileAlerts = False
+        except Exception:
+            previous = None
+        try:
+            yield
+        finally:
+            if previous is not None:
+                try:
+                    app.DisplayFileAlerts = previous
+                except Exception:
+                    pass
+
+    def connect(self, launch: bool = False) -> str:
+        """Attach to a running CATIA V5; start one only when *launch* is True.
 
         Returns a status message string.
         """
@@ -129,12 +170,25 @@ class CATIAConnection:
             logger.info("Connected to running CATIA V5 instance (%s)", version)
             return f"Connected to running CATIA V5 instance ({version})"
         except Exception:
-            logger.info("No running CATIA instance found, launching new one...")
+            self.app = None
+            logger.info("No running CATIA instance found")
+
+        if not launch:
+            raise CATIANotRunningError(
+                "CATIA V5 is not running. Ask the user to start CATIA and open or create the "
+                "document to work on, then retry. (catia_connect with launch=true starts CATIA "
+                "itself, which can take minutes.)"
+            )
+        if not self.allow_launch:
+            raise ValueError(
+                "Starting CATIA is disabled in read-only mode. Ask the user to start CATIA."
+            )
 
         # Phase 2: Launch a new CATIA instance
         try:
             self.app = win32com.client.Dispatch(self.CATIA_PROGID)
             self.app.Visible = True
+            self._notify_reset()
             version = self._get_version()
             logger.info("Launched new CATIA V5 instance (%s)", version)
             return f"Launched new CATIA V5 instance ({version})"
@@ -149,6 +203,7 @@ class CATIAConnection:
         """Disconnect from CATIA V5 (does not close CATIA)."""
         if self.app is not None:
             self.app = None
+        self._notify_reset()
         if self._initialized_com:
             try:
                 pythoncom.CoUninitialize()
@@ -158,7 +213,7 @@ class CATIAConnection:
         return "Disconnected from CATIA V5"
 
     def ensure_connected(self) -> None:
-        """Ensure we have an active CATIA connection, connecting if needed."""
+        """Attach to the running CATIA if needed; never starts CATIA."""
         if not self.is_connected:
             self.connect()
 

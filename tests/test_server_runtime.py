@@ -15,15 +15,21 @@ from catia_mcp.server import CATIAMCPServer
 
 def test_registered_tools_and_schemas_are_unchanged():
     server = CATIAMCPServer()
-    assert len(server._tool_router) == 112
+    assert len(server._tool_router) == 113
     assert not any(name.startswith("catia_caa") for name in server._tool_router)
     for schema in server._schemas.values():
         Draft202012Validator.check_schema(schema)
     asyncio.run(server.close())
 
 
-@pytest.mark.parametrize("error", [ValueError("Wrong sketch"), RuntimeError("No active document")])
-def test_ordinary_failure_does_not_block_connect_or_next_tool(monkeypatch, error):
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (ValueError("Wrong sketch"), "INVALID_ARGUMENT"),
+        (RuntimeError("No active document"), "OPERATION_FAILED"),
+    ],
+)
+def test_ordinary_failure_does_not_block_connect_or_next_tool(monkeypatch, error, code):
     async def run():
         server = CATIAMCPServer()
         monkeypatch.setattr(server.connection, "ensure_connected", lambda: None)
@@ -39,7 +45,7 @@ def test_ordinary_failure_does_not_block_connect_or_next_tool(monkeypatch, error
         try:
             failure = await server.call_tool("catia_new_part", {})
             assert failure.isError
-            assert failure.structuredContent["code"] == "COM_ERROR"
+            assert failure.structuredContent["code"] == code
             assert failure.structuredContent["message"] == str(error)
             assert not any(
                 "Bridge" in action
