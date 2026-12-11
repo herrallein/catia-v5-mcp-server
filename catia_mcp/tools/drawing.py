@@ -36,6 +36,14 @@ _PLANE_VECTORS = {
     "zx": (0, 0, 1, 1, 0, 0),
 }
 
+# Isometric view seen from (+1, +1, +1): horizontal and vertical sheet axes in
+# the part's coordinates (DefineIsometricView, field-checked on V5R20: a cube
+# shows as a regular hexagon).
+_ISO_VECTORS = (
+    -0.7071067811865476, 0.7071067811865476, 0.0,
+    -0.4082482904638631, -0.4082482904638631, 0.8164965809277261,
+)
+
 
 class DraftingTools:
     """Tools for CATIA V5 Drawing documents (generative drafting)."""
@@ -314,7 +322,8 @@ class DraftingTools:
                 "description": (
                     "Add a generative front view of an open Part to the "
                     "active Drawing's active sheet, projected on the chosen "
-                    "plane or on a planar face, then update it. Create the "
+                    "plane or on a planar face, then update it; plane "
+                    "'isometric' makes an isometric view. Create the "
                     "drawing first with catia_new_drawing; derive other "
                     "views with catia_drawing_projection_view / "
                     "section_view / detail_view. Field-validated on V5R20."
@@ -340,8 +349,12 @@ class DraftingTools:
                         },
                         "plane": {
                             "type": "string",
-                            "enum": ["xy", "yz", "zx"],
-                            "description": "Projection plane (default xy); ignored when 'face' is given",
+                            "enum": ["xy", "yz", "zx", "isometric"],
+                            "description": (
+                                "Projection plane (default xy), or 'isometric' for an "
+                                "isometric view from (+1, +1, +1); ignored when 'face' "
+                                "is given"
+                            ),
                         },
                         "face": {
                             "type": "string",
@@ -468,9 +481,11 @@ class DraftingTools:
         drawing = self._find_active_drawing()
 
         plane = (args.get("plane") or "xy").lower()
-        if plane not in _PLANE_VECTORS:
-            raise ValueError(f"Unknown plane '{plane}'. Use 'xy', 'yz', or 'zx'.")
-        vx1, vy1, vz1, vx2, vy2, vz2 = _PLANE_VECTORS[plane]
+        if plane not in _PLANE_VECTORS and plane != "isometric":
+            raise ValueError(
+                f"Unknown plane '{plane}'. Use 'xy', 'yz', 'zx' or 'isometric'."
+            )
+        vx1, vy1, vz1, vx2, vy2, vz2 = _PLANE_VECTORS.get(plane, _ISO_VECTORS)
 
         # Resolve every input before touching the sheet, so a bad argument
         # never leaves an empty unconfigured view behind.
@@ -524,6 +539,9 @@ class DraftingTools:
                 face_plane[6], face_plane[7], face_plane[8],
             )
             projection = f"plane of {face_name}"
+        elif plane == "isometric":
+            gb.DefineIsometricView(vx1, vy1, vz1, vx2, vy2, vz2)
+            projection = "isometric view"
         else:
             gb.DefineFrontView(vx1, vy1, vz1, vx2, vy2, vz2)
             projection = f"{plane.upper()} projection"

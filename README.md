@@ -82,6 +82,15 @@ This MCP server exposes **121 tools** that let an AI agent:
   `UNSUPPORTED_CAPABILITY` there (print to PDF in CATIA instead);
   `SystemService.Evaluate` runs agent VBScript with `CATIA` as the global
   object.
+  Faz 5, live-checked on R20 (found by the agent evaluation): a part made
+  with `AddNewComponent` inside an assembly has no window and cannot be
+  activated, so it cannot get geometry through the tools; instead the agent
+  models each part as its own document and inserts it with
+  `catia_add_component(document_name)` (`Products.AddComponent`, works for
+  unsaved documents, the part keeps its window). `DefineIsometricView` makes
+  an isometric drawing view (`catia_drawing_add_view(plane="isometric")`).
+  `Reframe` also fits a drawing sheet, so `catia_capture_view(fit=true)`
+  works there.
 - **V5R21 (2011)**: connection, diagnostics, parameters, views, screenshots
   and saving confirmed through the server, with no cache issue (issue #18).
   On this release, sketch point coordinates cannot be read through late
@@ -352,7 +361,52 @@ moves read back), `kinematics` (revolute joint, idempotent per pair,
 driven) and `inspection` (tree, health check, closed sketch, face/edge
 filters, angle, view capture as an image, document switching) and
 `workflow` (result block, tied rectangle, face and GSD-plane sketches, rib,
-slot, session undo); pick some with `--only`.
+slot, session undo) and `surface` (resources, prompts, structured output,
+the script tool, drawing PDF); pick some with `--only`.
+
+### Protecting the user's open documents
+
+`--protect-open-documents` (or `CATIA_MCP_PROTECT_OPEN_DOCUMENTS=1`) lets the
+server change only documents it created itself (`catia_new_part`,
+`catia_new_product`, `catia_new_drawing`, `catia_add_new_part`). Every other
+document, open before or opened later from disk, is protected: tools that
+change a document refuse while it is active (`PROTECTED_DOCUMENT`), it cannot
+be inserted into an assembly with `catia_add_component(document_name)`, and
+`overwrite=true` is refused. When the active document cannot be identified the
+change is refused too. Reading, exporting to a new file and view changes stay
+allowed. It cannot be combined with `--enable-script-tool` (a script reaches
+every document). `catia_status` lists the server's own documents.
+
+### Agent evaluation
+
+`python evals/run_eval.py --out C:/temp/eval` gives the twelve tasks of
+`evals/tasks.jsonl` to Claude Code (`claude -p`, only this MCP server, no
+built-in tools, Sonnet by default) and checks the result on the model the
+agent left in CATIA (volume, bounding box, feature count, components and
+constraints, drawing views) and the numbers in its answer. Write tasks run
+the agent's server with `--protect-open-documents`; read tasks prepare a part
+and run the agent in `--read-only` mode. The runner closes, without saving,
+only documents that appeared during a task and were never saved to disk, and
+stops (after cleaning up) if the document list does not come back or anything
+fails. Do not work in CATIA while it runs.
+
+Results on CATIA V5R20 (Sonnet, 2026-12-11):
+
+| Run | Tasks passed | Mean tool calls | Tool errors | Cost | Time |
+|---|---|---|---|---|---|
+| first run of this version | 9/12 | 8.6 | 2 | $0.89 | 3.5 min |
+| after the fixes it found | 12/12 | 10.8 | 1 | $1.00 | 3.8 min |
+| read tasks, this version | 3/3 | 1.7 | 0 | $0.13 | 0.5 min |
+| read tasks, before Faz 0 (940d35a) | 3/3 | 9.3 | 0 | $0.08 | 0.8 min |
+
+The first run's failures: one task expectation was wrong (W6), a part added
+with `catia_add_new_part` could not be given geometry (W8, now
+`catia_add_component(document_name)`), and there was no isometric view (W9,
+now `plane="isometric"`). The version before Faz 0 cannot run the write
+tasks safely (no document protection), so only the read tasks are compared. Results: `results_<label>.csv` (success, tool calls, tool
+errors, turns, time, cost) and a transcript per task. `--server-path` runs
+another checkout of the server for comparison (read tasks only if it has no
+document protection).
 
 ## Usage Examples
 
@@ -523,8 +577,8 @@ CATIA V5 Application
 ### Assembly Tools (9)
 | Tool | Description |
 |------|-------------|
-| `catia_add_component` | Add existing part to assembly |
-| `catia_add_new_part` | Create new part in assembly |
+| `catia_add_component` | Add a saved part/product file, or an open document (`document_name`, the way to assemble parts modelled now) |
+| `catia_add_new_part` | Create a new empty part in the assembly (on V5R20 it cannot get geometry through the tools) |
 | `catia_fix_constraint` | Fix a component in place |
 | `catia_coincidence_constraint` | Coincidence constraint |
 | `catia_offset_constraint` | Offset constraint |
@@ -564,7 +618,7 @@ CATIA V5 Application
 | Tool | Description |
 |------|-------------|
 | `catia_new_drawing` | Create a Drawing document (CATDrawing) |
-| `catia_drawing_add_view` | Add a generative view of a part or a single body: xy/yz/zx projection, or face-driven (projected on a chosen planar face), with in-plane rotation |
+| `catia_drawing_add_view` | Add a generative view of a part or a single body: xy/yz/zx projection, isometric, or face-driven (projected on a chosen planar face), with in-plane rotation |
 | `catia_drawing_projection_view` | Right/left/top/bottom/rear projection of an existing view |
 | `catia_drawing_section_view` | Section view or section cut along a polyline profile |
 | `catia_drawing_detail_view` | Circular detail view of a region |

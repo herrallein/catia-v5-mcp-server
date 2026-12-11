@@ -150,6 +150,26 @@ def structured_result(data: dict[str, Any]) -> CallToolResult:
     )
 
 
+# With --protect-open-documents only documents this server created can be
+# changed. These write tools create a document or only touch the view or a
+# file on disk, so they run whatever document is active.
+PROTECTION_EXEMPT_TOOLS = frozenset(
+    {
+        "catia_new_part",
+        "catia_new_product",
+        "catia_new_drawing",
+        "catia_export",
+        "catia_screenshot",
+        "catia_set_view",
+        "catia_fit_all",
+    }
+)
+# Tools whose new documents become the server's own.
+CREATING_TOOLS = frozenset(
+    {"catia_new_part", "catia_new_product", "catia_new_drawing", "catia_add_new_part"}
+)
+
+
 def structured_success(tool: str, result: str | CallToolResult) -> CallToolResult:
     """A successful read-only answer with structuredContent (OUTPUT_SCHEMA).
 
@@ -202,8 +222,18 @@ class CATIAMCPServer:
         read_only: bool = False,
         call_timeout: float | None = None,
         enable_script: bool = False,
+        protect_open_documents: bool = False,
     ) -> None:
         self.read_only = read_only
+        if protect_open_documents and enable_script and not read_only:
+            raise ValueError(
+                "--protect-open-documents and --enable-script-tool exclude each other: a "
+                "script can reach every document."
+            )
+        # With protection on, only documents this server created (FullName) can
+        # be changed; everything else, open now or opened later, is the user's.
+        self.protect_open_documents = protect_open_documents
+        self._own: set[str] = set()
         self.call_timeout = call_timeout_from_env() if call_timeout is None else call_timeout
         self.server = Server("catia-v5-mcp", instructions=INSTRUCTIONS)
         self.connection = CATIAConnection()
@@ -258,6 +288,8 @@ class CATIAMCPServer:
                 self._tool_router[name] = module
                 self._schemas[name] = definition["inputSchema"]
                 self._definitions.append(definition)
+        # Handles and own documents of an old CATIA session mean nothing now.
+        self.connection.add_reset_listener(self._own.clear)
         self._setup_handlers()
 
     def _setup_handlers(self) -> None:
@@ -315,6 +347,8 @@ class CATIAMCPServer:
             "connection_cached": self.connection.app is not None,
             "call_timeout_s": self.call_timeout,
             "tool_count": len(self._tool_router),
+            "protection": self.protect_open_documents,
+            "own_documents": sorted(self._own),
         }
 
     def _status_result(self) -> CallToolResult:
@@ -407,8 +441,14 @@ class CATIAMCPServer:
         try:
             if name not in {"catia_connect", "catia_disconnect"}:
                 self.connection.ensure_connected()
+                refusal = self._protection_refusal(name, arguments)
+                if refusal is not None:
+                    return refusal
             stage = "connect" if name == "catia_connect" else "execute"
+            before = self._open_documents() if self._tracks(name) else None
             result = module.execute(name, arguments)
+            if before is not None:
+                self._track_documents(name, before)
             if name in STRUCTURED_TOOLS and isinstance(result, (str, CallToolResult)):
                 logger.info("Tool result: %s (structured)", name)
                 return structured_success(name, result)
@@ -425,6 +465,83 @@ class CATIAMCPServer:
             code, message = classify_error(error, name)
             unchanged = stage == "connect" or name in READ_ONLY_TOOLS
             return failure(code, message, stage, False if unchanged else None, name)
+
+    def _open_documents(self) -> set[str]:
+        docs = self.connection.app.Documents
+        return {str(docs.Item(i).FullName) for i in range(1, docs.Count + 1)}
+
+    def _tracks(self, name: str) -> bool:
+        return self.protect_open_documents and name in CREATING_TOOLS | {
+            "catia_save_document", "catia_close_document",
+        }
+
+    def _track_documents(self, name: str, before: set[str]) -> None:
+        """Keep the set of own documents in step after a successful call."""
+        try:
+            after = self._open_documents()
+        except Exception:
+            logger.exception("Could not read the documents after %s", name)
+            return
+        if name in CREATING_TOOLS or name == "catia_save_document":
+            # new documents, or the new FullName of an own document saved as
+            added = after - before
+            self._own |= added
+            if added:
+                logger.info("Own documents: %s", sorted(added))
+        if name in ("catia_close_document", "catia_save_document"):
+            self._own -= before - after
+
+    def _protection_refusal(
+        self, name: str, arguments: dict[str, Any]
+    ) -> CallToolResult | None:
+        """With protect_open_documents: refuse changing any document this server
+        did not create. Fails closed: when the active document cannot be read,
+        the change is refused."""
+        if not self.protect_open_documents or name in READ_ONLY_TOOLS:
+            return None
+        app = self.connection.app
+
+        def refuse(message: str) -> CallToolResult:
+            return failure("PROTECTED_DOCUMENT", message, "validate", False, name)
+
+        if arguments.get("overwrite"):
+            return refuse(
+                "overwrite=true is refused with --protect-open-documents: an existing file "
+                "may be the user's. Write to a new file name."
+            )
+        if name == "catia_add_component" and arguments.get("document_name"):
+            source = None
+            try:
+                docs = app.Documents
+                for i in range(1, docs.Count + 1):
+                    if str(docs.Item(i).Name) == arguments["document_name"]:
+                        source = str(docs.Item(i).FullName)
+            except Exception:
+                source = None
+            if source is None or source not in self._own:
+                return refuse(
+                    f"'{arguments['document_name']}' was not created by this server and is "
+                    "protected (--protect-open-documents): it is not added to an assembly. "
+                    "Model the part with catia_new_part first."
+                )
+        if name in PROTECTION_EXEMPT_TOOLS:
+            return None
+        try:
+            active = str(app.ActiveDocument.FullName)
+        except Exception:
+            return refuse(
+                "The active document could not be identified, so nothing is changed "
+                "(--protect-open-documents). Create a document with catia_new_part, "
+                "catia_new_product or catia_new_drawing."
+            )
+        if active in self._own:
+            return None
+        return refuse(
+            f"'{active}' was not created by this server and is protected "
+            "(--protect-open-documents): it is not changed. Create a new document "
+            "(catia_new_part, catia_new_product, catia_new_drawing) or switch to one of "
+            "yours with catia_activate_document."
+        )
 
     async def close(self) -> None:
         try:
@@ -490,6 +607,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "modified, saved or exported (also: CATIA_MCP_READ_ONLY=1)",
     )
     parser.add_argument(
+        "--protect-open-documents",
+        action="store_true",
+        default=os.environ.get("CATIA_MCP_PROTECT_OPEN_DOCUMENTS", "").strip().lower()
+        in {"1", "true", "yes", "on"},
+        help="Change only documents this server created: the user's open documents and "
+        "files opened later are never modified, saved over or overwritten "
+        "(also: CATIA_MCP_PROTECT_OPEN_DOCUMENTS=1)",
+    )
+    parser.add_argument(
         "--enable-script-tool",
         action="store_true",
         help="Add catia_run_vbscript (runs VBScript inside CATIA; can change or delete "
@@ -509,15 +635,28 @@ def main(argv: list[str] | None = None) -> None:
         from catia_mcp.http_transport import check_bind
 
         check_bind(args.host, args.token)
+        if args.protect_open_documents and args.enable_script_tool:
+            raise SystemExit("--protect-open-documents and --enable-script-tool exclude each other.")
         if args.enable_script_tool and os.environ.get("CATIA_MCP_ALLOW_SCRIPT_HTTP") != "1":
             raise SystemExit(
                 "--enable-script-tool over --http lets any client holding the token run code "
                 "on this machine; set CATIA_MCP_ALLOW_SCRIPT_HTTP=1 to accept that."
             )
-        server = CATIAMCPServer(args.read_only, enable_script=args.enable_script_tool)
+        server = CATIAMCPServer(
+            args.read_only,
+            enable_script=args.enable_script_tool,
+            protect_open_documents=args.protect_open_documents,
+        )
         asyncio.run(server.run_http(args.host, args.port, args.token))
         return
-    asyncio.run(CATIAMCPServer(args.read_only, enable_script=args.enable_script_tool).run())
+    if args.protect_open_documents and args.enable_script_tool and not args.read_only:
+        raise SystemExit("--protect-open-documents and --enable-script-tool exclude each other.")
+    server = CATIAMCPServer(
+        args.read_only,
+        enable_script=args.enable_script_tool,
+        protect_open_documents=args.protect_open_documents,
+    )
+    asyncio.run(server.run())
 
 
 if __name__ == "__main__":
