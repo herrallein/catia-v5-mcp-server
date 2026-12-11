@@ -13,6 +13,19 @@ from catia_mcp.connection import CATIAConnection
 from catia_mcp.files import OVERWRITE_PROPERTY, output_target, size_text
 from catia_mcp.imaging import bmp_size, bmp_to_png
 
+# CATIA's own convention: Z is up. Front looks along +Y, top looks down -Z.
+# Every up vector is perpendicular to its sight (the isometric one is Z made
+# perpendicular to (-1,-1,-1); V5R20 keeps these exactly, field-checked).
+STANDARD_VIEWS: dict[str, dict[str, tuple[int, int, int]]] = {
+    "front":     {"sight": (0, 1, 0),    "up": (0, 0, 1)},
+    "back":      {"sight": (0, -1, 0),   "up": (0, 0, 1)},
+    "top":       {"sight": (0, 0, -1),   "up": (0, 1, 0)},
+    "bottom":    {"sight": (0, 0, 1),    "up": (0, -1, 0)},
+    "left":      {"sight": (1, 0, 0),    "up": (0, 0, 1)},
+    "right":     {"sight": (-1, 0, 0),   "up": (0, 0, 1)},
+    "isometric": {"sight": (-1, -1, -1), "up": (-1, -1, 2)},
+}
+
 # CATIA export format identifiers
 FORMAT_MAP = {
     "step": "stp",
@@ -204,19 +217,7 @@ class ExportTools:
         viewer = self.conn.active_window.ActiveViewer
         viewpoint = viewer.Viewpoint3D
 
-        # CATIA's own convention: Z is up. Front looks along +Y, top looks
-        # down -Z. Every up vector is perpendicular to its sight (the
-        # isometric one is Z made perpendicular to (-1,-1,-1); V5R20 keeps
-        # these exactly, field-checked).
-        views = {
-            "front":     {"sight": (0, 1, 0),    "up": (0, 0, 1)},
-            "back":      {"sight": (0, -1, 0),   "up": (0, 0, 1)},
-            "top":       {"sight": (0, 0, -1),   "up": (0, 1, 0)},
-            "bottom":    {"sight": (0, 0, 1),    "up": (0, -1, 0)},
-            "left":      {"sight": (1, 0, 0),    "up": (0, 0, 1)},
-            "right":     {"sight": (-1, 0, 0),   "up": (0, 0, 1)},
-            "isometric": {"sight": (-1, -1, -1), "up": (-1, -1, 2)},
-        }
+        views = STANDARD_VIEWS
 
         if view not in views:
             raise ValueError(f"Unknown view: '{view}'")

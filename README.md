@@ -14,7 +14,7 @@ The first open-source MCP server for CATIA V5. Drive parametric CAD modeling, me
 
 ## What it does
 
-This MCP server exposes **113 tools** that let an AI agent:
+This MCP server exposes **118 tools** that let an AI agent:
 
 - **Create and manage documents** — new Part, Product (assembly), open, save, close
 - **2D Sketching** — lines, rectangles, circles, arcs, splines, points, constraints
@@ -28,6 +28,7 @@ This MCP server exposes **113 tools** that let an AI agent:
 - **View control** — set standard views, fit all, capture screenshots
 - **Drafting** — Drawing documents, generative views (axis- or face-driven), projection/section/detail views, 3D-driven dimensions, text and tables (experimental, field-contributed)
 - **Diagnostics** — report the CATIA release and probe which automation APIs the installation exposes
+- **Inspection for agents** — the model tree in one call, a part health check, a picture of the 3D view returned to the agent as an image, closed-sketch geometry, face/edge filters (`normal="z"`, `direction="z"`, `curve="circle"`), angles, switching the active document
 
 ## Requirements
 
@@ -56,6 +57,17 @@ This MCP server exposes **113 tools** that let an AI agent:
   side). **Never measure an empty body on R20**: the measurement fails and
   every later measurement of that body fails too, even after features are
   added; the tools skip or refuse it.
+  Also live-checked on R20: closed-sketch geometry through Evaluate (line
+  ends, circle centre/radius, construction flags), `Part.IsUpToDate` /
+  `IsInactive` per feature, camera save and restore around a capture,
+  `GetAngleBetween`. Limits found on R20: the material manager
+  (`GetMaterialOnPart`, `ApplyMaterialOnPart`) is not reachable through
+  automation, so there is no material tool and `catia_get_inertia` reports
+  the density CATIA used (`material_density_kg_m3`, 1000 without a
+  material); a part loaded only as an assembly component cannot be made
+  the active document (`NewWindow` reopens the root product); after the
+  tools' per-feature updates the part reports a pending full update, which
+  `catia_check_part` does not count as an error.
 - **V5R21 (2011)**: connection, diagnostics, parameters, views, screenshots
   and saving confirmed through the server, with no cache issue (issue #18).
   On this release, sketch point coordinates cannot be read through late
@@ -303,8 +315,10 @@ values, closes only the documents it created (without saving) and verifies the
 open-document list is unchanged. Scenarios: `agent_interface`, `box`,
 `export`, `features` (naming, symmetric pad, feature types, circular
 pattern, a fillet CATIA cannot compute), `assembly` (new part components,
-moves read back) and `kinematics` (revolute joint, idempotent per pair,
-driven); pick some with `--only`.
+moves read back), `kinematics` (revolute joint, idempotent per pair,
+driven) and `inspection` (tree, health check, closed sketch, face/edge
+filters, angle, view capture as an image, document switching); pick some
+with `--only`.
 
 ## Usage Examples
 
@@ -478,13 +492,22 @@ CATIA V5 Application
 | `catia_list_components` | List assembly components |
 | `catia_list_constraints` | List assembly constraints |
 
-### Measurement Tools (6)
+### Inspection Tools (4)
+| Tool | Description |
+|------|-------------|
+| `catia_get_tree` | Bodies, features with types, sketches, geometrical sets, components or sheets of the active document in one call; `detailed` adds per-feature status |
+| `catia_check_part` | Features in error or deactivated, pending update, solid volume per body |
+| `catia_capture_view` | Picture of the 3D view returned as an MCP image (PNG, `max_px`); optional standard view/fit, camera restored |
+| `catia_activate_document` | Make another open document (with its own window) the active one |
+
+### Measurement Tools (7)
 | Tool | Description |
 |------|-------------|
 | `catia_measure_distance` | Measure distance between elements |
+| `catia_measure_angle` | Angle between planar faces, straight edges, planes or lines |
 | `catia_get_inertia` | Volume, area, mass, center of gravity |
 | `catia_get_bounding_box` | Bounding box from a vertex sweep of the final shape |
-| `catia_get_parameters` | List all parameters |
+| `catia_get_parameters` | Parameters with type, value, display text; `filter`, `limit` |
 | `catia_set_parameter` | Modify a parameter value |
 | `catia_update_part` | Force rebuild |
 

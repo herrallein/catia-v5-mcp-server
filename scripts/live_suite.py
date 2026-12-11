@@ -130,16 +130,11 @@ class Suite:
 
     async def count(self, tool: str) -> int:
         data = await self.call(tool)
-        return len(data) if isinstance(data, list) else 0
+        return int(data["total"]) if isinstance(data, dict) else 0
 
     async def edges_along_z(self) -> list[str]:
-        names = []
-        for edge in await self.call("catia_list_edges"):
-            info = await self.call("catia_get_element_info", {"element": edge["name"]})
-            direction = info.get("direction") if isinstance(info, dict) else None
-            if direction and abs(abs(direction[2]) - 1) < 1e-6:
-                names.append(edge["name"])
-        return names
+        data = await self.call("catia_list_edges", {"direction": "z"})
+        return [edge["name"] for edge in data["edges"]]
 
     # ── scenarios ──────────────────────────────────────────────
 
@@ -194,10 +189,8 @@ class Suite:
         hole += 0 if "FEATURE_NO_EFFECT" in str(empty) else math.pi * 9 * 5
         close(await self.volume(), 15000 - fillet_loss - hole, "volume after 2nd pocket")
 
-        areas = []
-        for face in await self.call("catia_list_faces"):
-            info = await self.call("catia_get_element_info", {"element": face["name"]})
-            areas.append(info.get("area_mm2", 0))
+        faces = (await self.call("catia_list_faces", {"surface": "curved"}))["faces"]
+        areas = [face.get("area_mm2", 0) for face in faces]
         if not any(math.isclose(area, 2 * math.pi * 4 * 10, rel_tol=1e-4) for area in areas):
             raise SuiteFailure(f"no Ø8 hole wall of 251.327 mm2 among {areas}")
 
@@ -217,7 +210,7 @@ class Suite:
     async def scenario_agent_interface(self) -> None:
         """Schema, status, read-only server and error codes seen by an agent."""
         tools = (await self.s.list_tools()).tools
-        if len(tools) < 113 or any(t.annotations is None for t in tools):
+        if len(tools) < 118 or any(t.annotations is None for t in tools):
             raise SuiteFailure("every tool must carry annotations")
         bad = await self.call("catia_pad", {"height": 5, "sketch": "x"}, ok=False)
         if bad.get("code") != "INVALID_ARGUMENT":
@@ -349,6 +342,16 @@ class Suite:
             geoset.AppendHybridShape(line)
             part.Update()
         app.Documents.Item("MCP_Kin.CATProduct").Activate()
+        # A component part has no window of its own: refused, nothing changes.
+        refused = await self.call(
+            "catia_activate_document", {"name": "MCP_KA.CATPart"}, ok=False
+        )
+        if refused.get("code") != "UNSUPPORTED_CAPABILITY":
+            raise SuiteFailure(f"component activation not refused clearly: {refused}")
+        tree = await self.call("catia_get_tree")
+        names = [c["name"] for c in tree.get("components", [])]
+        if names != ["MCP_KA.1", "MCP_KB.1"]:
+            raise SuiteFailure(f"product tree wrong: {tree}")
 
         args = {
             "component_a": "MCP_KA.1", "component_b": "MCP_KB.1",
@@ -370,7 +373,77 @@ class Suite:
             raise SuiteFailure("mechanism info empty")
 
 
-SCENARIOS = ["agent_interface", "box", "export", "features", "assembly", "kinematics"]
+    async def scenario_inspection(self) -> None:
+        """Tree, health check, closed-sketch read, angle, filters, view capture."""
+        await self.new_part("MCP_Insp")
+        await self.call("catia_create_sketch", {"plane": "xy"})
+        await self.call("catia_sketch_rectangle", {"x1": 0, "y1": 0, "x2": 40, "y2": 20})
+        await self.call("catia_sketch_circle", {"cx": 20, "cy": 10, "radius": 5})
+        sketch = await self.close_sketch()
+        await self.call("catia_pad", {"height": 10, "sketch_name": sketch})
+
+        tree = await self.call("catia_get_tree", {"detailed": True})
+        body = tree["bodies"][0]
+        if not body["active"] or [f["type"] for f in body["features"]] != ["Pad"]:
+            raise SuiteFailure(f"tree wrong: {tree}")
+        if body["features"][0].get("sketch") != sketch or not body["features"][0]["up_to_date"]:
+            raise SuiteFailure(f"tree detail wrong: {tree}")
+
+        health = await self.call("catia_check_part")
+        if not health["healthy"]:
+            raise SuiteFailure(f"fresh part reported unhealthy: {health}")
+        close(health["bodies"][0]["volume_mm3"], 8000 - math.pi * 250, "check_part volume")
+
+        geo = await self.call("catia_sketch_get_geometry", {"sketch_name": sketch})
+        circles = [e for e in geo["elements"] if e["type"] == "circle"]
+        lines = [e for e in geo["elements"] if e["type"] == "line"]
+        if len(circles) != 1 or len(lines) != 4:
+            raise SuiteFailure(f"closed sketch not read: {geo}")
+        close(circles[0]["radius_mm"], 5, "circle radius from the closed sketch")
+        close(circles[0]["center_mm"][0], 20, "circle centre x")
+
+        tops = await self.call("catia_list_faces", {"normal": "z"})
+        if tops["matching_filter"] != 2:
+            raise SuiteFailure(f"expected top and bottom faces: {tops}")
+        close(tops["faces"][0]["area_mm2"], 800 - math.pi * 25, "top face area")
+        vertical = (await self.call("catia_list_edges", {"direction": "z"}))["edges"]
+        if len(vertical) != 4:
+            raise SuiteFailure(f"expected 4 vertical edges: {vertical}")
+        sides = (await self.call("catia_list_faces", {"normal": "x"}))["faces"]
+        angle = await self.call(
+            "catia_measure_angle", {"element1": tops["faces"][0]["name"], "element2": sides[0]["name"]}
+        )
+        close(angle["angle_deg"], 90, "top/side angle")
+
+        raw = await self.s.call_tool("catia_capture_view", {"view": "top", "max_px": 400})
+        images = [item for item in raw.content if getattr(item, "type", "") == "image"]
+        if raw.isError or len(images) != 1:
+            raise SuiteFailure(f"no image returned: {raw.content}")
+        import base64
+
+        png = base64.b64decode(images[0].data)
+        width, height = int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big")
+        if not png.startswith(b"\x89PNG") or max(width, height) > 400:
+            raise SuiteFailure(f"capture is not a PNG within 400 px: {width}x{height}")
+        (self.out / "capture_top.png").write_bytes(png)
+
+        params = await self.call("catia_get_parameters", {"filter": "Pad.1", "limit": 50})
+        lengths = [p for p in params if isinstance(p, dict) and p.get("type") == "length_mm"]
+        if not lengths:
+            raise SuiteFailure(f"parameter types not read: {params}")
+
+        # Two standalone documents: switch back and forth by name.
+        await self.new_part("MCP_Insp2")
+        await self.call("catia_activate_document", {"name": "MCP_Insp.CATPart"})
+        if (await self.call("catia_get_tree"))["document"] != "MCP_Insp.CATPart":
+            raise SuiteFailure("activate_document did not switch back")
+        # Cleanup closes the newest test document first, from the front.
+        await self.call("catia_activate_document", {"name": "MCP_Insp2.CATPart"})
+
+
+SCENARIOS = [
+    "agent_interface", "box", "export", "features", "assembly", "kinematics", "inspection",
+]
 
 
 async def run(out: Path, only: list[str]) -> dict[str, Any]:

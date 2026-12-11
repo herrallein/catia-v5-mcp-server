@@ -583,13 +583,40 @@ class PartDesignTools:
             {
                 "name": "catia_list_edges",
                 "description": (
-                    "List the edges of the final solid shape as indexed names "
-                    "(Edge.N). These indices feed catia_measure_distance; for "
-                    "fillet/chamfer targeting see each tool's own contract."
+                    "List the edges of the active body's solid as indexed names (Edge.N) for "
+                    "catia_fillet, catia_chamfer, catia_measure_distance and "
+                    "catia_measure_angle. detail=true or a filter (curve, direction, "
+                    "min_length_mm) adds each edge's geometry, e.g. direction='z' finds the "
+                    "vertical edges in one call."
                 ),
                 "inputSchema": {
                     "type": "object",
-                    "properties": {},
+                    "properties": {
+                        "detail": {
+                            "type": "boolean",
+                            "description": "Add each edge's geometry (curve type, length, direction or centre/radius). Default false.",
+                        },
+                        "curve": {
+                            "type": "string",
+                            "enum": ["line", "circle", "other"],
+                            "description": "Keep only edges of this curve type (implies detail)",
+                        },
+                        "direction": {
+                            "type": "string",
+                            "enum": ["x", "y", "z"],
+                            "description": "Keep only straight edges parallel to this axis (implies detail)",
+                        },
+                        "min_length_mm": {
+                            "type": "number",
+                            "description": "Keep only edges at least this long (implies detail)",
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 2000,
+                            "description": "Most edges returned (default 200)",
+                        },
+                    },
                 },
             },
             {
@@ -598,15 +625,45 @@ class PartDesignTools:
                     "List the faces of a body's final solid shape as indexed "
                     "names (Face.N) for catia_measure_distance, shell, draft, "
                     "thickness and face-driven drawing views. Defaults to the "
-                    "main body; pass body_name to enumerate another body "
-                    "(use the same body_name in catia_drawing_add_view)."
+                    "active body; pass body_name to enumerate another body "
+                    "(use the same body_name in catia_drawing_add_view). detail=true or a "
+                    "filter (surface, normal, min_area_mm2) adds each face's area, centre "
+                    "and plane normal, e.g. normal='+z' finds the top/bottom faces."
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "body_name": {
                             "type": "string",
-                            "description": "Body to enumerate (default: the part's main body)",
+                            "description": "Body to enumerate (default: the active body)",
+                        },
+                        "detail": {
+                            "type": "boolean",
+                            "description": "Add each face's area, centre and normal. Default false.",
+                        },
+                        "surface": {
+                            "type": "string",
+                            "enum": ["planar", "curved"],
+                            "description": "Keep only planar or only curved faces (implies detail)",
+                        },
+                        "normal": {
+                            "type": "string",
+                            "enum": ["x", "y", "z"],
+                            "description": (
+                                "Keep only planar faces whose normal is along this axis, "
+                                "e.g. 'z' for top and bottom faces (implies detail). CATIA's "
+                                "plane normal is not oriented outward, so no sign is given."
+                            ),
+                        },
+                        "min_area_mm2": {
+                            "type": "number",
+                            "description": "Keep only faces at least this large (implies detail)",
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 2000,
+                            "description": "Most faces returned (default 200)",
                         },
                     },
                 },
@@ -755,9 +812,9 @@ class PartDesignTools:
             case "catia_list_features":
                 return self._list_features()
             case "catia_list_faces":
-                return self._list_faces(arguments.get("body_name"))
+                return self._list_faces(arguments.get("body_name"), arguments)
             case "catia_list_edges":
-                return self._list_edges()
+                return self._list_edges(arguments)
             case "catia_create_body":
                 return self._create_body(arguments)
             case "catia_set_active_body":
@@ -1810,7 +1867,61 @@ class PartDesignTools:
             return "No features in the active body"
         return json.dumps(features, indent=2)
 
-    def _list_faces(self, body_name: str | None = None) -> str:
+    def _cells(
+        self, body: Any, kind: str, args: dict[str, Any], keep: Any, filtered: bool
+    ) -> str:
+        """Indexed Face.N / Edge.N list, optionally with geometry and filters."""
+        limit = int(args.get("limit", 200))
+        try:
+            refs = topology_references(self.conn.hso, body, kind, solid_only=True)
+        except Exception as e:
+            raise RuntimeError(f"Could not enumerate {kind.lower()}s: {_error_text(e)}") from e
+        detail = bool(args.get("detail")) or filtered
+        rows: list[dict[str, Any]] = []
+        matched = 0
+        if detail:
+            from catia_mcp.tools.measurement import MeasurementTools
+
+            measure = MeasurementTools(self.conn)
+        unmeasured = 0
+        for index, ref in enumerate(refs, start=1):
+            if not filtered and len(rows) >= limit:
+                break  # no filter: nothing past the limit needs measuring
+            name = f"{kind}.{index}"
+            row: dict[str, Any] = {"index": index, "name": name}
+            if detail:
+                try:
+                    row.update(measure.element_info(kind, name, ref))
+                except Exception as e:
+                    row["error"] = f"geometry unavailable: {_error_text(e)}"
+                    unmeasured += 1
+                row.pop("element", None)
+                if filtered and ("error" in row or not keep(row)):
+                    continue
+            matched += 1
+            if len(rows) < limit:
+                rows.append(row)
+        if not filtered:
+            matched = len(refs)
+        result: dict[str, Any] = {
+            "body": str(body.Name),
+            "total": len(refs),
+            "listed": len(rows),
+            kind.lower() + "s": rows,
+        }
+        if filtered:
+            result["matching_filter"] = matched
+        if unmeasured:
+            result["unmeasured"] = (
+                f"{unmeasured} {kind.lower()}(s) could not be measured"
+                + (" and were left out of the filter" if filtered else "")
+            )
+        if matched > len(rows):
+            result["truncated"] = f"{matched - len(rows)} more; raise limit or filter"
+        return json.dumps(result, indent=2)
+
+    def _list_faces(self, body_name: str | None = None, args: dict[str, Any] | None = None) -> str:
+        args = args or {}
         self.conn.ensure_connected()
         if body_name:
             part = self.conn.get_active_part()
@@ -1825,41 +1936,63 @@ class PartDesignTools:
         else:
             body = self.conn.get_active_part_body()
 
-        faces = []
-        try:
-            if body.Shapes.Count == 0:
-                return "No solid shape in the active body yet"
-            # Enumerate the body's result, not its last feature (which only
-            # owns part of the faces after a fillet or pocket).
-            count = len(topology_references(self.conn.hso, body, "Face", solid_only=True))
-            faces = [{"index": i, "name": f"Face.{i}"} for i in range(1, count + 1)]
-        except Exception as e:
-            raise RuntimeError(f"Could not enumerate faces: {_error_text(e)}") from e
+        if body.Shapes.Count == 0:
+            return "No solid shape in the active body yet"
+        surface = args.get("surface")
+        normal = args.get("normal")
+        min_area = args.get("min_area_mm2")
+        axis = {"x": 0, "y": 1, "z": 2}.get(normal or "")
 
-        if not faces:
-            return "No faces found on the final shape"
-        return json.dumps(faces, indent=2)
+        def keep(row: dict[str, Any]) -> bool:
+            planar = row.get("surface") == "planar"
+            if surface == "planar" and not planar:
+                return False
+            if surface == "curved" and planar:
+                return False
+            if axis is not None:
+                vector = row.get("plane_normal")
+                if not planar or not vector or abs(abs(vector[axis]) - 1) > 1e-6:
+                    return False
+            area = row.get("area_mm2")
+            if min_area is not None and not (isinstance(area, (int, float)) and area >= min_area):
+                return False
+            return True
 
-    def _list_edges(self) -> str:
+        filtered = any(v is not None for v in (surface, normal, min_area))
+        # The body's result, not its last feature (which only owns part of
+        # the faces after a fillet or pocket).
+        return self._cells(body, "Face", args, keep, filtered)
+
+    def _list_edges(self, args: dict[str, Any] | None = None) -> str:
+        args = args or {}
         self.conn.ensure_connected()
         body = self.conn.get_active_part_body()
+        if body.Shapes.Count == 0:
+            return "No solid shape in the active body yet"
+        curve = args.get("curve")
+        direction = args.get("direction")
+        min_length = args.get("min_length_mm")
+        axis = {"x": 0, "y": 1, "z": 2}.get(direction or "")
 
-        edges = []
-        try:
-            if body.Shapes.Count == 0:
-                return "No solid shape in the active body yet"
-            # Enumerate the body's result, not its last feature. Canonical
-            # indexed names are accepted by catia_measure_distance,
-            # catia_fillet and catia_chamfer; raw HSO names are long and
-            # unusable in searches.
-            count = len(topology_references(self.conn.hso, body, "Edge", solid_only=True))
-            edges = [{"index": i, "name": f"Edge.{i}"} for i in range(1, count + 1)]
-        except Exception as e:
-            raise RuntimeError(f"Could not enumerate edges: {_error_text(e)}") from e
+        def keep(row: dict[str, Any]) -> bool:
+            kind = row.get("curve")
+            if curve == "other" and kind in ("line", "circle"):
+                return False
+            if curve in ("line", "circle") and kind != curve:
+                return False
+            if axis is not None:
+                vector = row.get("direction")
+                if kind != "line" or not vector or abs(abs(vector[axis]) - 1) > 1e-6:
+                    return False
+            length = row.get("length_mm")
+            if min_length is not None and not (
+                isinstance(length, (int, float)) and length >= min_length
+            ):
+                return False
+            return True
 
-        if not edges:
-            return "No edges found on the active body"
-        return json.dumps(edges, indent=2)
+        filtered = any(v is not None for v in (curve, direction, min_length))
+        return self._cells(body, "Edge", args, keep, filtered)
 
     # ── Body management & Boolean operations ──────────────────────────
 

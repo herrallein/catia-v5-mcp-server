@@ -141,8 +141,8 @@ def test_list_faces_and_edges_enumerate_the_body_not_the_last_feature():
         hso=sel,
     )
     tools = PartDesignTools(conn)
-    assert len(json.loads(tools._list_faces())) == 10
-    assert len(json.loads(tools._list_edges())) == 24
+    assert json.loads(tools._list_faces())["total"] == 10
+    assert len(json.loads(tools._list_edges())["edges"]) == 24
     assert tools._topo_reference("Edge", 24) == "e23"
     assert set(sel.searched_owner) == {body}
 

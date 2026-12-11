@@ -41,6 +41,11 @@ READ_ONLY_TOOLS = frozenset(
         "catia_sketch_get_geometry",
         "catia_drawing_list_view_geometry",
         "catia_kin_get_mechanism_info",
+        "catia_get_tree",
+        "catia_check_part",
+        "catia_capture_view",
+        "catia_activate_document",
+        "catia_measure_angle",
     }
 )
 
@@ -85,16 +90,19 @@ drawings, measurements (volume, mass, inertia, bounding box, distance), paramete
 and STEP/IGES/STL export.
 
 Rules:
-- Every tool works on the ACTIVE CATIA document (the window in front). Check with \
-catia_list_documents / catia_get_active_document_info first. The user must not switch \
-CATIA windows while a tool runs.
+- Every tool works on the ACTIVE CATIA document (the window in front). Start with \
+catia_get_tree (names, types, active body) and catia_list_documents; switch with \
+catia_activate_document. The user must not switch CATIA windows while a tool runs.
 - Part workflow: catia_new_part -> catia_create_sketch(plane) -> catia_sketch_* -> \
 catia_close_sketch -> catia_pad / catia_pocket / catia_shaft -> catia_fillet / catia_chamfer \
 (edge_name=Edge.N) -> verify.
-- Verify every change instead of trusting the success text: catia_get_inertia (volume, mass), \
-catia_get_bounding_box, catia_list_features, catia_get_element_info.
-- Face.N, Edge.N and Vertex.N names come from catia_list_faces / catia_list_edges. They are \
-renumbered after every geometry change: list again before reusing a name.
+- Verify every change instead of trusting the success text: catia_check_part (features in \
+error), catia_capture_view (returns a picture you can look at), catia_get_inertia (volume, \
+mass), catia_get_bounding_box, catia_get_element_info. A closed sketch is read with \
+catia_sketch_get_geometry(sketch_name).
+- Face.N, Edge.N and Vertex.N names come from catia_list_faces / catia_list_edges; with \
+detail or a filter (e.g. normal="+z", curve="circle") they also give area, normal, length, \
+radius. They are renumbered after every geometry change: list again before reusing a name.
 - Units: lengths in mm, angles in degrees, mass in kg, density in kg/m3. Output keys name \
 their unit (volume_mm3, mass_kg).
 - There is no undo. catia_delete_feature removes a feature by name. Never save, close or \
@@ -153,6 +161,10 @@ class FeatureUpdateError(RuntimeError):
     """CATIA could not compute a feature the tool has just created."""
 
 
+class UnsupportedOperationError(RuntimeError):
+    """A field-checked limit of CATIA automation; the message says what to do instead."""
+
+
 _BUILTIN_ATTRIBUTE_ERROR = re.compile(
     r"^'(NoneType|str|int|float|bool|dict|list|tuple|set|bytes)' object has no attribute"
 )
@@ -194,6 +206,8 @@ def classify_error(error: BaseException, tool: str) -> tuple[str, str]:
         return "CATIA_NOT_RUNNING", str(error)
     if isinstance(error, FeatureUpdateError):
         return "UPDATE_FAILED", str(error)
+    if isinstance(error, UnsupportedOperationError):
+        return "UNSUPPORTED_CAPABILITY", str(error)
     if isinstance(error, FileNotFoundError):
         return "FILE_NOT_FOUND", str(error)
     if isinstance(error, FileExistsError):

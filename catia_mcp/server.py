@@ -35,6 +35,7 @@ from catia_mcp.tools.document import DocumentTools
 from catia_mcp.tools.drawing import DraftingTools
 from catia_mcp.tools.export import ExportTools
 from catia_mcp.tools.gsd import GSDTools
+from catia_mcp.tools.inspection import InspectionTools
 from catia_mcp.tools.kinematics import KinematicsTools
 from catia_mcp.tools.knowledge import KnowledgeTools
 from catia_mcp.tools.measurement import MeasurementTools
@@ -171,6 +172,7 @@ class CATIAMCPServer:
         self.assembly_tools = AssemblyTools(self.connection)
         self.measurement_tools = MeasurementTools(self.connection)
         self.export_tools = ExportTools(self.connection)
+        self.inspection_tools = InspectionTools(self.connection)
         self._tool_modules = [
             self.document_tools,
             self.sketcher_tools,
@@ -183,6 +185,7 @@ class CATIAMCPServer:
             self.assembly_tools,
             self.measurement_tools,
             self.export_tools,
+            self.inspection_tools,
         ]
         self._tool_router: dict[str, Any] = {}
         self._schemas: dict[str, dict] = {}
@@ -320,6 +323,9 @@ class CATIAMCPServer:
                 self.connection.ensure_connected()
             stage = "connect" if name == "catia_connect" else "execute"
             result = module.execute(name, arguments)
+            if isinstance(result, CallToolResult):  # e.g. text plus an image
+                logger.info("Tool result: %s (%d content items)", name, len(result.content))
+                return result
             if isinstance(result, dict):
                 logger.info("Tool result: %s %s", name, result.get("code"))
                 return structured_result(result)

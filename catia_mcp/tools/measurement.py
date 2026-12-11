@@ -11,7 +11,7 @@ import re
 from typing import Any
 
 from catia_mcp.agent_meta import FeatureUpdateError, describe_com_error, is_com_error
-from catia_mcp.connection import CATIAConnection, body_has_no_solid
+from catia_mcp.connection import CATIAConnection, body_has_no_solid, com_type_name
 from catia_mcp.tools.topology import (
     box_of,
     circle_extremes,
@@ -189,17 +189,42 @@ class MeasurementTools:
             {
                 "name": "catia_get_parameters",
                 "description": (
-                    "List all user-defined and computed parameters of the active part. "
-                    "Includes dimensions, formulas, and design tables."
+                    "List the parameters of the active part (feature dimensions such as "
+                    "'Part1\\PartBody\\Pad.1\\FirstLimit\\Length', and user parameters) with "
+                    "their type, value (length_mm / angle_deg in mm and degrees; for other "
+                    "dimension types read the unit in 'display') and CATIA's display text. "
+                    "Use the full name with catia_set_parameter."
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "filter": {
                             "type": "string",
-                            "description": "Optional name filter (partial match)",
+                            "description": "Optional name filter (partial match, case-insensitive)",
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 5000,
+                            "description": "Most parameters listed (default 200); the answer gives the total.",
                         },
                     },
+                },
+            },
+            {
+                "name": "catia_measure_angle",
+                "description": (
+                    "Angle in degrees between two elements of the active part: planar faces, "
+                    "straight edges, planes or lines, by Face.N / Edge.N (catia_list_faces / "
+                    "catia_list_edges) or tree name ('xy plane', 'Line.1')."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "element1": {"type": "string", "description": "First element (Face.N, Edge.N or tree name)"},
+                        "element2": {"type": "string", "description": "Second element"},
+                    },
+                    "required": ["element1", "element2"],
                 },
             },
             {
@@ -244,7 +269,9 @@ class MeasurementTools:
             case "catia_get_element_info":
                 return self._get_element_info(arguments["element"])
             case "catia_get_parameters":
-                return self._get_parameters(arguments.get("filter"))
+                return self._get_parameters(arguments.get("filter"), int(arguments.get("limit", 200)))
+            case "catia_measure_angle":
+                return self._measure_angle(arguments["element1"], arguments["element2"])
             case "catia_set_parameter":
                 return self._set_parameter(arguments["name"], arguments["value"])
             case "catia_update_part":
@@ -510,6 +537,10 @@ class MeasurementTools:
             vals = self._evaluate_floats(self._VBS_INERTIA, "catia_mcp_inertia", [body])
             mass_material = vals[0]
             result["mass_from_material_kg"] = sig(mass_material)
+            if volume_m3:
+                # CATIA uses 1000 kg/m3 when no material is applied; the
+                # material itself is not readable through automation on R20.
+                result["material_density_kg_m3"] = sig(mass_material / volume_m3)
             inertia = vals[1:10]
             # Products of inertia of a symmetric part come back as ~1e-16
             # numerical noise next to ~1e-6 diagonal terms: report them as 0.
@@ -661,13 +692,17 @@ class MeasurementTools:
         self.conn.ensure_connected()
         part = self.conn.get_active_part()
         ref = self._resolve_reference(part, element)
+        return json.dumps(self.element_info(kind, element, ref), indent=2)
+
+    def element_info(self, kind: str, element: str, ref: Any) -> dict[str, Any]:
+        """Geometry of one topology cell (Face, Edge or Vertex) from its Reference."""
         measurable = _bound_measurable(self._spa_workbench().GetMeasurable(ref))
         info: dict[str, Any] = {"element": element, "kind": kind.lower()}
 
         if kind == "Vertex":
             p = self._read_measurable_array(measurable, "GetPoint", 3)
             info["point_mm"] = _xyz(p)
-            return json.dumps(info, indent=2)
+            return info
 
         if kind == "Face":
             try:
@@ -687,7 +722,7 @@ class MeasurementTools:
                     info["normal_note"] = "plane normal; its sign is not oriented outward"
             except Exception:
                 info["surface"] = "curved (no plane)"
-            return json.dumps(info, indent=2)
+            return info
 
         # Edge: geometry from points (mm), length unit calibrated on them.
         geo = self._edge_geometry(None, ref, measurable=measurable)
@@ -708,28 +743,47 @@ class MeasurementTools:
             if d is not None:
                 info["direction"] = [round(v, 6) + 0.0 for v in d]
         info["length_mm"] = _edge_length_mm(measurable, start, mid, end)
-        return json.dumps(info, indent=2)
+        return info
 
-    def _get_parameters(self, name_filter: str | None = None) -> str:
+    _PARAM_TYPES = {
+        "Length": "length_mm", "Angle": "angle_deg", "RealParam": "real",
+        "IntParam": "integer", "BoolParam": "boolean", "StrParam": "string",
+        # Other dimensions keep CATIA's type name: their Value unit is not
+        # field-checked, so read 'display' for the unit.
+    }
+
+    def _get_parameters(self, name_filter: str | None = None, limit: int = 200) -> str:
         self.conn.ensure_connected()
         part = self.conn.get_active_part()
         params = part.Parameters
+        app = getattr(self.conn, "app", None)
 
         result = []
+        matched = 0
         for i in range(1, params.Count + 1):
             param = params.Item(i)
             name = param.Name
 
             if name_filter and name_filter.lower() not in name.lower():
                 continue
+            matched += 1
+            if len(result) >= limit:
+                continue
 
             info: dict[str, Any] = {"name": name}
+            kind = com_type_name(app, param)
+            info["type"] = self._PARAM_TYPES.get(kind, kind)
             try:
                 info["value"] = param.Value
             except Exception:
                 info["value"] = "N/A"
             try:
-                info["comment"] = param.Comment
+                info["display"] = str(param.ValueAsString())
+            except Exception:
+                pass
+            try:
+                if param.Comment:
+                    info["comment"] = param.Comment
             except Exception:
                 pass
 
@@ -737,7 +791,37 @@ class MeasurementTools:
 
         if not result:
             return "No parameters found" + (f" matching '{name_filter}'" if name_filter else "")
+        if matched > len(result):
+            result.append({"truncated": f"{matched - len(result)} more; raise limit or filter"})
         return json.dumps(result, indent=2, ensure_ascii=False)
+
+    _VBS_ANGLE = (
+        "Function catia_mcp_angle(m, r)\n"
+        "    catia_mcp_angle = m.GetAngleBetween(r)\n"
+        "End Function\n"
+    )
+
+    def _measure_angle(self, element1: str, element2: str) -> str:
+        self.conn.ensure_connected()
+        part = self.conn.get_active_part()
+        ref1 = self._resolve_reference(part, element1)
+        ref2 = self._resolve_reference(part, element2)
+        measurable = self._spa_workbench().GetMeasurable(ref1)
+        try:
+            angle = float(
+                self.conn.app.SystemService.Evaluate(
+                    self._VBS_ANGLE, 0, "catia_mcp_angle", [measurable, ref2]
+                )
+            )
+        except Exception as error:
+            raise RuntimeError(
+                f"CATIA could not measure an angle between '{element1}' and '{element2}' "
+                f"({error}). Both must be planar faces, straight edges, planes or lines."
+            ) from error
+        return json.dumps(
+            {"element1": element1, "element2": element2, "angle_deg": round(angle, 6)},
+            indent=2,
+        )
 
     def _set_parameter(self, name: str, value: float) -> str:
         self.conn.ensure_connected()
