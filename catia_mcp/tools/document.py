@@ -6,16 +6,82 @@ Create, open, save, close, and list documents (Part, Product, Drawing).
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
 
 from catia_mcp.connection import CATIAConnection
+
+ALLOWED_ROOTS_ENV = "CATIA_MCP_ALLOWED_ROOTS"
+
+
+def allowed_roots() -> list[str]:
+    """Roots from CATIA_MCP_ALLOWED_ROOTS (os.pathsep-separated), resolved."""
+    raw = os.environ.get(ALLOWED_ROOTS_ENV, "")
+    return [_resolve(r) for r in raw.split(os.pathsep) if r.strip()]
+
+
+def _resolve(path: str) -> str:
+    # realpath collapses '..' and follows symlinks and junctions, so a link
+    # inside an allowed root cannot point the open outside it.
+    path = os.path.abspath(path.strip())
+    try:
+        path = os.path.realpath(path)
+    except OSError:
+        path = os.path.normpath(path)
+    return os.path.normcase(path)
+
+
+def _is_unc(path: str) -> bool:
+    return path.strip().startswith(("\\\\", "//"))
+
+
+def check_open_path(file_path: str, read_only: bool) -> str:
+    """Return the resolved path when opening it is allowed, else raise.
+
+    With CATIA_MCP_ALLOWED_ROOTS set, the resolved file must sit inside one
+    of the resolved roots (any mode). Without it, read-only mode refuses to
+    open files at all, and full mode keeps the historical behaviour.
+    """
+    roots = allowed_roots()
+    if not roots:
+        if read_only:
+            raise PermissionError(
+                "OPEN_PATH_NOT_ALLOWED: in read-only mode catia_open_document only "
+                f"opens files under the folders listed in {ALLOWED_ROOTS_ENV} "
+                f"(separated by '{os.pathsep}'), and it is not set. Add it to the "
+                "server's environment, e.g. claude mcp add ... -e "
+                f"{ALLOWED_ROOTS_ENV}=D:\\CAD\\Review"
+            )
+        return file_path
+    if not os.path.isabs(file_path.strip()):
+        raise PermissionError(
+            f"OPEN_PATH_NOT_ALLOWED: '{file_path}' is not an absolute path."
+        )
+    if _is_unc(file_path) and not any(_is_unc(r) for r in roots):
+        # Refused before resolving: resolving a UNC path contacts the server.
+        raise PermissionError(
+            f"OPEN_PATH_NOT_ALLOWED: network path '{file_path}' is outside the "
+            f"folders allowed by {ALLOWED_ROOTS_ENV}."
+        )
+    resolved = _resolve(file_path)
+    for root in roots:
+        try:
+            if os.path.commonpath([resolved, root]) == root:
+                return resolved
+        except ValueError:  # different drives or UNC vs local
+            continue
+    raise PermissionError(
+        f"OPEN_PATH_NOT_ALLOWED: '{file_path}' resolves to '{resolved}', outside "
+        f"the folders allowed by {ALLOWED_ROOTS_ENV}."
+    )
 
 
 class DocumentTools:
     """Tools for managing CATIA V5 documents."""
 
-    def __init__(self, connection: CATIAConnection) -> None:
+    def __init__(self, connection: CATIAConnection, read_only: bool = False) -> None:
         self.conn = connection
+        self.read_only = read_only
 
     def get_tool_definitions(self) -> list[dict[str, Any]]:
         return [
@@ -72,7 +138,12 @@ class DocumentTools:
             },
             {
                 "name": "catia_open_document",
-                "description": "Open an existing CATIA document from a file path (.CATPart, .CATProduct, .CATDrawing).",
+                "description": (
+                    "Open an existing CATIA document from a file path (.CATPart, "
+                    ".CATProduct, .CATDrawing). Restricted to the folders in "
+                    "CATIA_MCP_ALLOWED_ROOTS when set; in read-only mode that "
+                    "setting is required."
+                ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -190,6 +261,11 @@ class DocumentTools:
         return f"Created new Product (assembly) document: '{product_name}'{rename_note}"
 
     def _open_document(self, file_path: str) -> str:
+        check_open_path(file_path, self.read_only)
+        if not os.path.isfile(file_path):
+            # Checked here: Documents.Open on a missing file stalled the STA
+            # worker past the 120 s client timeout on V5R20.
+            raise FileNotFoundError(f"No such file: '{file_path}'")
         self.conn.ensure_connected()
         docs = self.conn.documents
         doc = docs.Open(file_path)

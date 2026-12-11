@@ -85,6 +85,7 @@ READ_ONLY_TOOLS = frozenset(
         "catia_get_parameters",
         "catia_get_inertia",
         "catia_get_bounding_box",
+        "catia_get_element_info",
         "catia_measure_distance",
         "catia_list_features",
         "catia_list_bodies",
@@ -107,7 +108,7 @@ class CATIAMCPServer:
         self.server = Server("catia-v5-mcp")
         self.connection = CATIAConnection()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="catia-sta")
-        self.document_tools = DocumentTools(self.connection)
+        self.document_tools = DocumentTools(self.connection, read_only=read_only)
         self.sketcher_tools = SketcherTools(self.connection)
         self.part_design_tools = PartDesignTools(self.connection)
         self.gsd_tools = GSDTools(self.connection)

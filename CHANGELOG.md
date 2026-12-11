@@ -4,7 +4,28 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Added
+- **`catia_get_element_info`** (read-only): area, centre and plane normal of
+  a face, length and line direction or circle centre/radius/normal of an
+  edge, point of a vertex, by `Face.N` / `Edge.N` / `Vertex.N`. Edge
+  lengths are unit-checked against the curve's own points. Field-checked
+  on V5R20 against hand values (planar 1699.04 mm2, hole wall 251.327 mm2,
+  240-degree R10 arc 41.8879 mm).
+
+### Security
+- **`catia_open_document` path restriction**: with
+  `CATIA_MCP_ALLOWED_ROOTS` (os.pathsep-separated folders) set, only files
+  inside them open, after resolving `..`, symlinks and junctions; network
+  paths are refused before resolution unless a root is itself a network
+  path. In read-only mode the setting is required, so a read-only server
+  no longer opens arbitrary files. Missing files are refused before CATIA
+  is called (a missing file stalled the COM worker past the client
+  timeout on V5R20).
+
 ### Fixed
+- **A pocket that removes no material no longer stays in the tree**: the
+  `FEATURE_NO_EFFECT` pocket the call has just created is deleted (its
+  sketch is kept) and the result says so.
 - **Topology was enumerated on the last feature, not on the solid** (V5R20
   field test): after a fillet or pocket, `catia_list_faces` /
   `catia_list_edges`, `Face.N` / `Edge.N` resolution and the bounding box
