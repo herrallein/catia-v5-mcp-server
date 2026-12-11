@@ -108,7 +108,7 @@ class CATIAMCPServer:
         self.server = Server("catia-v5-mcp")
         self.connection = CATIAConnection()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="catia-sta")
-        self.document_tools = DocumentTools(self.connection, read_only=read_only)
+        self.document_tools = DocumentTools(self.connection)
         self.sketcher_tools = SketcherTools(self.connection)
         self.part_design_tools = PartDesignTools(self.connection)
         self.gsd_tools = GSDTools(self.connection)

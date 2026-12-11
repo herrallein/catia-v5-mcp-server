@@ -12,17 +12,10 @@ All notable changes to this project are documented here.
   on V5R20 against hand values (planar 1699.04 mm2, hole wall 251.327 mm2,
   240-degree R10 arc 41.8879 mm).
 
-### Security
-- **`catia_open_document` path restriction**: with
-  `CATIA_MCP_ALLOWED_ROOTS` (os.pathsep-separated folders) set, only files
-  inside them open, after resolving `..`, symlinks and junctions; network
-  paths are refused before resolution unless a root is itself a network
-  path. In read-only mode the setting is required, so a read-only server
-  no longer opens arbitrary files. Missing files are refused before CATIA
-  is called (a missing file stalled the COM worker past the client
-  timeout on V5R20).
-
 ### Fixed
+- **`catia_open_document` on a missing file** is refused before CATIA is
+  called: on V5R20 `Documents.Open` on one stalled the COM worker past the
+  client timeout. Existing files open exactly as before.
 - **A pocket that removes no material no longer stays in the tree**: the
   `FEATURE_NO_EFFECT` pocket the call has just created is deleted (its
   sketch is kept) and the result says so.

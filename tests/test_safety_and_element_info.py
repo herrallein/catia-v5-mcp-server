@@ -1,109 +1,24 @@
-"""Open-path restriction, removal of a no-effect pocket, and the read-only
+"""Missing-file guard, removal of a no-effect pocket, and the read-only
 element info tool. COM-free (fake objects)."""
 
 import json
-import os
 from types import SimpleNamespace
 
 import pytest
 
 from catia_mcp.server import READ_ONLY_TOOLS
-from catia_mcp.tools import document, measurement
-from catia_mcp.tools.document import ALLOWED_ROOTS_ENV, DocumentTools, check_open_path
+from catia_mcp.tools import measurement
+from catia_mcp.tools.document import DocumentTools
 from catia_mcp.tools.measurement import MeasurementTools
 from catia_mcp.tools.part_design import PartDesignTools
 
-# --- 1. open path restriction ------------------------------------------------
+# --- 1. missing file is refused before CATIA ---------------------------------
 
 
-@pytest.fixture
-def roots(tmp_path, monkeypatch):
-    allowed = tmp_path / "allowed"
-    (allowed / "sub").mkdir(parents=True)
-    (tmp_path / "other").mkdir()
-    monkeypatch.setenv(ALLOWED_ROOTS_ENV, str(allowed))
-    return tmp_path
-
-
-def test_read_only_without_roots_refuses(monkeypatch):
-    monkeypatch.delenv(ALLOWED_ROOTS_ENV, raising=False)
-    with pytest.raises(PermissionError, match=ALLOWED_ROOTS_ENV):
-        check_open_path(r"C:\any\part.CATPart", read_only=True)
-
-
-def test_full_mode_without_roots_keeps_old_behaviour(monkeypatch):
-    monkeypatch.delenv(ALLOWED_ROOTS_ENV, raising=False)
-    assert check_open_path(r"C:\any\part.CATPart", read_only=False) == r"C:\any\part.CATPart"
-
-
-def test_inside_root_is_allowed(roots):
-    p = roots / "allowed" / "sub" / "a.CATPart"
-    assert check_open_path(str(p), read_only=True) == os.path.normcase(os.path.realpath(p))
-
-
-def test_dotdot_escape_is_refused(roots):
-    p = str(roots / "allowed" / ".." / "other" / "a.CATPart")
-    with pytest.raises(PermissionError, match="outside"):
-        check_open_path(p, read_only=True)
-
-
-def test_prefix_sibling_is_refused(roots):
-    # 'allowed2' shares the 'allowed' prefix but is not inside it.
-    (roots / "allowed2").mkdir()
-    with pytest.raises(PermissionError, match="outside"):
-        check_open_path(str(roots / "allowed2" / "a.CATPart"), read_only=True)
-
-
-def test_relative_path_is_refused(roots):
-    with pytest.raises(PermissionError, match="absolute"):
-        check_open_path("a.CATPart", read_only=True)
-
-
-def test_unc_path_is_refused_with_local_root(roots):
-    with pytest.raises(PermissionError, match="outside"):
-        check_open_path(r"\\server\share\a.CATPart", read_only=True)
-
-
-def test_case_insensitive_on_windows(roots):
-    if os.name != "nt":
-        pytest.skip("Windows path semantics")
-    p = str(roots / "ALLOWED" / "sub" / "a.CATPart")
-    assert check_open_path(p, read_only=True)
-
-
-def test_link_out_of_root_is_refused(roots):
-    link = roots / "allowed" / "link"
-    try:
-        os.symlink(roots / "other", link, target_is_directory=True)
-    except (OSError, NotImplementedError):
-        if os.name != "nt":
-            pytest.skip("symlinks unavailable")
-        import subprocess
-
-        r = subprocess.run(
-            ["cmd", "/c", "mklink", "/J", str(link), str(roots / "other")],
-            capture_output=True,
-        )
-        if r.returncode != 0:
-            pytest.skip("junctions unavailable")
-    with pytest.raises(PermissionError, match="outside"):
-        check_open_path(str(link / "a.CATPart"), read_only=True)
-
-
-def test_open_document_checks_before_touching_catia(monkeypatch):
-    monkeypatch.delenv(ALLOWED_ROOTS_ENV, raising=False)
+def test_missing_file_is_refused_before_catia(tmp_path):
     conn = SimpleNamespace(ensure_connected=lambda: pytest.fail("CATIA touched"))
-    tools = DocumentTools(conn, read_only=True)
-    with pytest.raises(PermissionError):
-        tools._open_document(r"C:\x\a.CATPart")
-    assert document.ALLOWED_ROOTS_ENV == "CATIA_MCP_ALLOWED_ROOTS"
-
-
-def test_missing_file_is_refused_before_catia(roots):
-    conn = SimpleNamespace(ensure_connected=lambda: pytest.fail("CATIA touched"))
-    tools = DocumentTools(conn, read_only=True)
     with pytest.raises(FileNotFoundError):
-        tools._open_document(str(roots / "allowed" / "missing.CATPart"))
+        DocumentTools(conn)._open_document(str(tmp_path / "missing.CATPart"))
 
 
 # --- 2. no-effect pocket is removed -----------------------------------------
