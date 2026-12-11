@@ -10,6 +10,13 @@ import re
 from typing import Any
 
 from catia_mcp.connection import CATIAConnection
+from catia_mcp.tools.topology import (
+    box_of,
+    circle_extremes,
+    is_circular,
+    sig,
+    topology_references,
+)
 
 # CATIA V5's SPAWorkbench Measurable API returns every value in MKS units
 # (meters, m2, m3, kg.m2) regardless of the document's display units.
@@ -115,10 +122,12 @@ class MeasurementTools:
             {
                 "name": "catia_get_bounding_box",
                 "description": (
-                    "Get the bounding box of the active part from a vertex "
-                    "sweep of the final shape, in mm. Exact for planar-faced "
-                    "solids; curved faces may extend beyond the reported "
-                    "bounds (stated in the result)."
+                    "Get the bounding box of the active body in mm, read-only, "
+                    "from its vertices and the exact extremes of its circular "
+                    "edges. Exact for solids bounded by planes, cylinders and "
+                    "cones; other curved edges are sampled and spherical or "
+                    "toroidal faces may extend beyond the bounds (the result "
+                    "states which, with an 'exact' flag)."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -218,6 +227,8 @@ class MeasurementTools:
         "    For i = 0 To 8\n"
         "        a(i + 1) = m(i)\n"
         "    Next\n"
+        "    ' Read-only: drop the measure object Inertias.Add appended.\n"
+        "    oSPA.Inertias.Remove oSPA.Inertias.Count\n"
         "    catia_mcp_inertia = a\n"
         "End Function\n"
     )
@@ -239,14 +250,14 @@ class MeasurementTools:
         """Resolve an element name to a CATIA Reference.
 
         Tree-named objects (Pad.1, Sketch.2) resolve through a Name= search.
-        Topology uses the indexed form Face.N / Edge.N over the body's final
-        shape, matching the indices listed by catia_list_faces and
+        Topology uses the indexed form Face.N / Edge.N / Vertex.N over the
+        active body's result, matching the indices listed by catia_list_faces and
         catia_list_edges. Topology references come from the selection's
         Reference property: CreateReferenceFromObject rejects HSO-resolved
         topology cells (field-verified E_INVALIDARG on V5R20).
         """
         sel = self.conn.hso
-        topo = re.match(r"^(Face|Edge)\.(\d+)$", name)
+        topo = re.match(r"^(Face|Edge|Vertex)\.(\d+)$", name)
         try:
             if topo:
                 kind, idx = topo.group(1), int(topo.group(2))
@@ -256,18 +267,17 @@ class MeasurementTools:
                         f"Cannot resolve '{name}': the active body has no "
                         "solid shape to enumerate topology from."
                     )
-                last_shape = body.Shapes.Item(body.Shapes.Count)
-                sel.Clear()
-                sel.Add(last_shape)
-                sel.Search(f"Topology.{kind},sel")
-                count = sel.Count
-                if idx < 1 or idx > count:
+                # Enumerate on the body (its final result), not on its last
+                # feature, which only owns part of the topology after a
+                # fillet or pocket.
+                refs = topology_references(sel, body, kind, solid_only=True)
+                if idx < 1 or idx > len(refs):
                     raise RuntimeError(
-                        f"'{name}' is out of range: the final shape exposes "
-                        f"{count} {kind.lower()}(s). Use catia_list_faces / "
+                        f"'{name}' is out of range: the active body exposes "
+                        f"{len(refs)} {kind.lower()}(s). Use catia_list_faces / "
                         "catia_list_edges to enumerate valid indices."
                     )
-                return sel.Item(idx).Reference
+                return refs[idx - 1]
 
             sel.Clear()
             sel.Search(f"Name={name},all")
@@ -297,10 +307,91 @@ class MeasurementTools:
         # Unlike Area/Volume (MKS), GetMinimumDistance returns the document's
         # length unit, like GetCOG: field-verified on V5-6R2020 (B30), where
         # faces 35 mm apart measured 35, not 0.035 (#22).
-        measurable = _bound_measurable(spa.GetMeasurable(ref1))
-        distance = measurable.GetMinimumDistance(ref2)
+        try:
+            measurable = _bound_measurable(spa.GetMeasurable(ref1))
+            distance = measurable.GetMinimumDistance(ref2)
+            return (
+                f"Minimum distance between '{elem1_name}' and '{elem2_name}': "
+                f"{distance:.4f} mm"
+            )
+        except Exception as direct_error:
+            # SPA rejects some whole objects (sketches, bodies: "The method
+            # GetMinimumDistance failed" on V5R20) while it accepts their
+            # topology cells. Fall back to the minimum over the cells.
+            cells1 = self._decompose(elem1_name)
+            cells2 = self._decompose(elem2_name)
+            if cells1 is None and cells2 is None:
+                raise
+            distance, pairs = self._min_over_cells(
+                spa, cells1 or [ref1], cells2 or [ref2], direct_error
+            )
+            via = []
+            if cells1 is not None:
+                via.append(f"{len(cells1)} cells of '{elem1_name}'")
+            if cells2 is not None:
+                via.append(f"{len(cells2)} cells of '{elem2_name}'")
+            return (
+                f"Minimum distance between '{elem1_name}' and '{elem2_name}': "
+                f"{distance:.4f} mm (minimum over {pairs} topology pairs: "
+                f"{', '.join(via)}; the whole object is not measurable directly)"
+            )
 
-        return f"Minimum distance between '{elem1_name}' and '{elem2_name}': {distance:.4f} mm"
+    _MAX_DISTANCE_PAIRS = 2000
+
+    def _decompose(self, name: str) -> list[Any] | None:
+        """Topology cells (faces, else edges, else vertices) of a tree-named
+        object, or None for indexed topology names and unknown names."""
+        if re.match(r"^(Face|Edge|Vertex)\.\d+$", name):
+            return None
+        sel = self.conn.hso
+        try:
+            sel.Clear()
+            sel.Search(f"Name={name},all")
+            if sel.Count == 0:
+                return None
+            obj = sel.Item(1).Value
+        except Exception:
+            return None
+        finally:
+            try:
+                sel.Clear()
+            except Exception:
+                pass
+        for kind in ("Face", "Edge", "Vertex"):
+            try:
+                refs = topology_references(sel, obj, kind)
+            except Exception:
+                refs = []
+            if refs:
+                return refs
+        return None
+
+    def _min_over_cells(
+        self, spa: Any, cells1: list[Any], cells2: list[Any], direct_error: Exception
+    ) -> tuple[float, int]:
+        if len(cells1) * len(cells2) > self._MAX_DISTANCE_PAIRS:
+            raise RuntimeError(
+                f"{len(cells1)} x {len(cells2)} topology pairs exceed the "
+                f"{self._MAX_DISTANCE_PAIRS}-pair limit; measure between "
+                f"faces or edges instead (direct measure failed: {direct_error})"
+            )
+        best: float | None = None
+        pairs = 0
+        for c1 in cells1:
+            measurable = _bound_measurable(spa.GetMeasurable(c1))
+            for c2 in cells2:
+                try:
+                    d = float(measurable.GetMinimumDistance(c2))
+                except Exception:
+                    continue
+                pairs += 1
+                if best is None or d < best:
+                    best = d
+        if best is None:
+            raise RuntimeError(
+                f"No topology pair was measurable (direct measure failed: {direct_error})"
+            )
+        return best, pairs
 
     def _get_inertia(self, density: float | None = None) -> str:
         self.conn.ensure_connected()
@@ -350,77 +441,134 @@ class MeasurementTools:
             # Inertia data lives on the SPAWorkbench Inertia object, not on
             # Measurable (Measurable.GetInertia does not exist in V5).
             vals = self._evaluate_floats(self._VBS_INERTIA, "catia_mcp_inertia", [body])
-            result["mass_from_material_kg"] = round(vals[0], 6)
+            mass_material = vals[0]
+            result["mass_from_material_kg"] = sig(mass_material)
             inertia = vals[1:10]
+            # Products of inertia of a symmetric part come back as ~1e-16
+            # numerical noise next to ~1e-6 diagonal terms: report them as 0.
+            scale = max((abs(v) for v in inertia), default=0.0)
+            inertia = [0.0 if abs(v) <= 1e-9 * scale else v for v in inertia]
+            # Significant-digit rounding: terms of a hand-sized part are
+            # ~1e-6 kg.m2 and a fixed 4-decimal round reported them as 0.
             result["inertia_matrix_kg_m2"] = [
-                [round(inertia[0], 4), round(inertia[1], 4), round(inertia[2], 4)],
-                [round(inertia[3], 4), round(inertia[4], 4), round(inertia[5], 4)],
-                [round(inertia[6], 4), round(inertia[7], 4), round(inertia[8], 4)],
+                [sig(inertia[3 * r + c]) for c in range(3)] for r in range(3)
             ]
+            result["inertia_matrix_kg_mm2"] = [
+                [sig(inertia[3 * r + c] * 1e6) for c in range(3)] for r in range(3)
+            ]
+            result["inertia_note"] = (
+                "about the center of gravity, from the material density in CATIA"
+            )
+            if density and mass_material > 0 and volume_m3:
+                scale = density / (mass_material / volume_m3)
+                result["inertia_matrix_kg_mm2_at_density"] = [
+                    [sig(inertia[3 * r + c] * 1e6 * scale) for c in range(3)]
+                    for r in range(3)
+                ]
         except Exception as e:
             result["inertia_matrix_kg_m2"] = f"unavailable: {e}"
 
         return json.dumps(result, indent=2)
 
+    _BBOX_MAX_EDGES = 1000
+
+    def _edge_geometry(self, spa: Any, ref: Any) -> dict[str, Any]:
+        """Classify one edge for the bounding box: its three curve points
+        (start, mid, end, in mm) and, for circles and arcs, the axis
+        extremes. Nothing in the model is created or modified."""
+        measurable = spa.GetMeasurable(ref)
+        pts = self._read_measurable_array(measurable, "GetPointsOnCurve", 9)
+        start, mid, end = pts[0:3], pts[3:6], pts[6:9]
+        try:
+            center = self._read_measurable_array(measurable, "GetCenter", 3)
+        except Exception:
+            center = None
+        if center is not None and is_circular(center, [start, mid, end]):
+            try:
+                normal = self._read_measurable_array(measurable, "GetDirection", 3)
+            except Exception:
+                normal = None
+            extremes = circle_extremes(center, normal, start, mid, end)
+            if extremes is not None:
+                return {"kind": "circle", "points": extremes}
+        chord = sum((a - b) ** 2 for a, b in zip(start, end)) ** 0.5
+        half = sum((a - b) ** 2 for a, b in zip(start, mid)) ** 0.5
+        straight = chord > 1e-9 and abs(2 * half - chord) <= 1e-6 * max(1.0, chord)
+        return {"kind": "line" if straight else "curve", "points": [start, mid, end]}
+
     def _get_bounding_box(self) -> str:
-        # Measurable has no bounding-box method in any V5 release, so the
-        # box is computed from the final shape's vertices (exact for
-        # planar-faced solids; curved faces can extend past their vertices,
-        # which the output states explicitly).
+        # Measurable has no bounding-box method in any V5 release. The box
+        # is built from the active body's topology, read-only: its vertices,
+        # plus the exact axis extremes of every circular edge (an arc's
+        # extreme lies between its vertices, and a full circle may have a
+        # single seam vertex). Other curved edges are sampled at three
+        # points and flagged as approximate. Doubly curved faces (spheres,
+        # tori) can still bulge past their edges; the result says so.
         self.conn.ensure_connected()
-        part = self.conn.get_active_part()
         body = self.conn.get_active_part_body()
         if body.Shapes.Count == 0:
             raise RuntimeError("The active body has no solid shape yet.")
-        last_shape = body.Shapes.Item(body.Shapes.Count)
 
         sel = self.conn.hso
-        refs = []
-        try:
-            sel.Clear()
-            sel.Add(last_shape)
-            sel.Search("Topology.Vertex,sel")
-            count = sel.Count
-            if count == 0:
-                raise RuntimeError(
-                    "UNSUPPORTED_CAPABILITY: the final shape exposes no "
-                    "vertices (fully curved solid); a bounding box cannot be "
-                    "derived through the V5 automation API."
-                )
-            truncated = count > 200
-            if truncated:
-                count = 200  # cap the sweep; stated in the output below
-            for i in range(1, count + 1):
-                refs.append(sel.Item(i).Reference)
-        finally:
-            try:
-                sel.Clear()
-            except Exception:
-                pass
+        vertex_refs = topology_references(sel, body, "Vertex", solid_only=True)
+        edge_refs = topology_references(sel, body, "Edge", solid_only=True)
+        if not vertex_refs and not edge_refs:
+            raise RuntimeError(
+                "UNSUPPORTED_CAPABILITY: the active body exposes no vertices "
+                "and no edges (e.g. a closed doubly curved solid); a bounding "
+                "box cannot be derived read-only through the V5 automation API."
+            )
+        edges_capped = len(edge_refs) > self._BBOX_MAX_EDGES
+        edge_refs = edge_refs[: self._BBOX_MAX_EDGES]
 
         spa = self._spa_workbench()
-        xs, ys, zs = [], [], []
-        for ref in refs:
+        points: list[Any] = []
+        for ref in vertex_refs:
             # Vertex coordinates in the document's length unit (mm).
-            pt = self._read_measurable_array(spa.GetMeasurable(ref), "GetPoint", 3)
-            xs.append(pt[0])
-            ys.append(pt[1])
-            zs.append(pt[2])
+            points.append(self._read_measurable_array(spa.GetMeasurable(ref), "GetPoint", 3))
 
+        counts = {"circle": 0, "line": 0, "curve": 0, "failed": 0}
+        for ref in edge_refs:
+            try:
+                geo = self._edge_geometry(spa, ref)
+            except Exception:
+                counts["failed"] += 1
+                continue
+            counts[geo["kind"]] += 1
+            points.extend(geo["points"])
+
+        if not points:
+            raise RuntimeError(
+                "UNSUPPORTED_CAPABILITY: no vertex or edge of the active body "
+                "could be measured; a bounding box cannot be derived."
+            )
+        lo, hi = box_of(points)
+        exact = counts["curve"] == 0 and counts["failed"] == 0 and not edges_capped
+        notes = [
+            f"{len(vertex_refs)} vertices and {len(edge_refs)} edges of the active "
+            f"body ({counts['line']} straight, {counts['circle']} circular, "
+            f"{counts['curve']} other curves sampled at 3 points"
+            + (f", {counts['failed']} unreadable" if counts["failed"] else "")
+            + ")",
+        ]
+        if edges_capped:
+            notes.append(f"edge sweep capped at {self._BBOX_MAX_EDGES} edges")
+        notes.append(
+            "exact for solids bounded by planes, cylinders and cones"
+            if exact
+            else "approximate: some curved edges were sampled, not solved"
+        )
+        notes.append("spherical or toroidal faces may extend beyond these bounds")
         result = {
-            "min": {"x": round(min(xs), 4), "y": round(min(ys), 4), "z": round(min(zs), 4)},
-            "max": {"x": round(max(xs), 4), "y": round(max(ys), 4), "z": round(max(zs), 4)},
+            "min": {"x": round(lo[0], 4), "y": round(lo[1], 4), "z": round(lo[2], 4)},
+            "max": {"x": round(hi[0], 4), "y": round(hi[1], 4), "z": round(hi[2], 4)},
             "dimensions": {
-                "length_x": round(max(xs) - min(xs), 4),
-                "length_y": round(max(ys) - min(ys), 4),
-                "length_z": round(max(zs) - min(zs), 4),
+                "length_x": round(hi[0] - lo[0], 4),
+                "length_y": round(hi[1] - lo[1], 4),
+                "length_z": round(hi[2] - lo[2], 4),
             },
-            "method": (
-                f"vertex sweep over {len(refs)} vertices of the final shape; "
-                "exact for planar-faced solids, curved faces may extend "
-                "beyond these bounds"
-                + (" (vertex count capped at 200)" if truncated else "")
-            ),
+            "exact": exact,
+            "method": "; ".join(notes),
         }
         return json.dumps(result, indent=2)
 
