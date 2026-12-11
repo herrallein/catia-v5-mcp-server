@@ -37,6 +37,18 @@ All notable changes to this project are documented here.
   `limit`; the answer is now an object with `total` and the list.
 - `catia_get_parameters`: type, display text and `limit`;
   `catia_get_inertia`: `material_density_kg_m3`.
+- **MCP surface (Faz 4)**: resources `catia://guide/workflows`,
+  `catia://guide/v5r20-limits`, `catia://active/tree`; prompts
+  `catia_model_part`, `catia_inspect_part` (the only one in read-only mode),
+  `catia_make_drawing`; `outputSchema` and `structuredContent` on the
+  read-only tools (text answers unchanged); "use X instead" pointers between
+  overlapping tools (list features/tree, mirror/GSD symmetry,
+  create/set parameter, screenshot/capture view, update/check part); opt-in
+  `catia_run_vbscript` behind `--enable-script-tool` (never read-only); a
+  test keeps README tool counts and every tool name the agent reads in
+  instructions, guides, prompts and descriptions in step with the code.
+  `catia_export` reports a PDF CATIA did not write as
+  `UNSUPPORTED_CAPABILITY` (V5R20 writes none through automation).
 - **Write workflow (Faz 3)**: `catia_rib`, `catia_slot`, `catia_undo_last`
   (removes this session's own creations, newest first; never the user's:
   it deletes only the recorded COM object, and refuses when CATIA would

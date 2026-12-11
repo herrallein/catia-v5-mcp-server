@@ -31,7 +31,8 @@ class KnowledgeTools:
                     "Create a user parameter on the active Part, or set its "
                     "value if it already exists. Types: length (mm), angle "
                     "(deg), real, integer, string, boolean. Parameters can "
-                    "then drive features through formulas."
+                    "then drive features through formulas. To change an existing "
+                    "parameter, such as a pad length, use catia_set_parameter."
                 ),
                 "inputSchema": {
                     "type": "object",

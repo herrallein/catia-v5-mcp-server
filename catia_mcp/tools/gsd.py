@@ -486,7 +486,10 @@ class GSDTools:
             },
             {
                 "name": "catia_gsd_symmetry",
-                "description": "Mirror an element about a plane ('xy', 'yz', 'zx', or plane name).",
+                "description": (
+                    "Mirror a wireframe or surface element about a plane ('xy', 'yz', 'zx', "
+                    "or plane name). For a solid feature or body use catia_mirror."
+                ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {

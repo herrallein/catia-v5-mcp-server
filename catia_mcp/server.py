@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 import logging.handlers
+import math
 import os
 import sys
 import threading
@@ -16,14 +17,24 @@ from typing import Any
 
 from jsonschema import ValidationError, validate
 from mcp.server import Server
+from mcp.server.lowlevel.helper_types import ReadResourceContents
 from mcp.server.stdio import stdio_server
-from mcp.types import CallToolResult, TextContent, Tool
+from mcp.types import (
+    CallToolResult,
+    GetPromptResult,
+    Prompt,
+    Resource,
+    TextContent,
+    Tool,
+)
 
+from catia_mcp import guides
 from catia_mcp.agent_meta import (
     INSTRUCTIONS,
     READ_ONLY_TOOLS,
     STATUS_DEFINITION,
     STATUS_TOOL,
+    STRUCTURED_TOOLS,
     classify_error,
     finalize_definition,
 )
@@ -40,6 +51,7 @@ from catia_mcp.tools.kinematics import KinematicsTools
 from catia_mcp.tools.knowledge import KnowledgeTools
 from catia_mcp.tools.measurement import MeasurementTools
 from catia_mcp.tools.part_design import PartDesignTools
+from catia_mcp.tools.script import ScriptTools
 from catia_mcp.tools.sketcher import SketcherTools
 
 __all__ = ["CATIAMCPServer", "READ_ONLY_TOOLS", "main", "parse_args"]
@@ -86,9 +98,12 @@ def call_timeout_from_env() -> float:
     if not raw:
         return DEFAULT_CALL_TIMEOUT_S
     try:
-        return max(0.0, float(raw))
+        value = float(raw)
     except ValueError:
         return DEFAULT_CALL_TIMEOUT_S
+    if not math.isfinite(value):  # inf/nan would break the JSON of catia_status
+        return DEFAULT_CALL_TIMEOUT_S
+    return max(0.0, value)
 
 
 def _preview(arguments: dict[str, Any]) -> str:
@@ -135,6 +150,37 @@ def structured_result(data: dict[str, Any]) -> CallToolResult:
     )
 
 
+def structured_success(tool: str, result: str | CallToolResult) -> CallToolResult:
+    """A successful read-only answer with structuredContent (OUTPUT_SCHEMA).
+
+    The text the tool wrote stays the text content; structuredContent holds
+    the same answer parsed: a JSON object as data, a JSON list as data.items,
+    plain text as the message.
+    """
+    if isinstance(result, CallToolResult):
+        if result.structuredContent is not None:
+            return result
+        content = list(result.content)
+        text = "\n".join(getattr(item, "text", "") for item in content)
+    else:
+        text = result
+        content = [TextContent(type="text", text=text)]
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        data, message = parsed, "Answer in data."
+    elif isinstance(parsed, list):
+        data, message = {"items": parsed}, f"{len(parsed)} item(s) in data.items."
+    else:
+        data, message = {}, text
+    envelope = operation_result(
+        tool=tool, ok=True, code="OK", message=message, data=data, modified=False
+    )
+    return CallToolResult(content=content, structuredContent=envelope, isError=False)
+
+
 def failure(
     code: str, message: str, stage: str, modified: bool | None, tool: str
 ) -> CallToolResult:
@@ -151,7 +197,12 @@ def failure(
 
 
 class CATIAMCPServer:
-    def __init__(self, read_only: bool = False, call_timeout: float | None = None) -> None:
+    def __init__(
+        self,
+        read_only: bool = False,
+        call_timeout: float | None = None,
+        enable_script: bool = False,
+    ) -> None:
         self.read_only = read_only
         self.call_timeout = call_timeout_from_env() if call_timeout is None else call_timeout
         self.server = Server("catia-v5-mcp", instructions=INSTRUCTIONS)
@@ -187,6 +238,8 @@ class CATIAMCPServer:
             self.export_tools,
             self.inspection_tools,
         ]
+        if enable_script and not read_only:
+            self._tool_modules.append(ScriptTools(self.connection))
         self._tool_router: dict[str, Any] = {}
         self._schemas: dict[str, dict] = {}
         self._definitions: list[dict[str, Any]] = []
@@ -215,6 +268,39 @@ class CATIAMCPServer:
         @self.server.call_tool(validate_input=False)
         async def handle_call_tool(name: str, arguments: dict[str, Any] | None) -> CallToolResult:
             return await self.call_tool(name, arguments or {})
+
+        @self.server.list_resources()
+        async def handle_list_resources() -> list[Resource]:
+            return [Resource(**resource) for resource in guides.RESOURCES]
+
+        @self.server.read_resource()
+        async def handle_read_resource(uri: Any) -> list[ReadResourceContents]:
+            return await self.read_resource(str(uri))
+
+        @self.server.list_prompts()
+        async def handle_list_prompts() -> list[Prompt]:
+            return guides.list_prompts(self.read_only)
+
+        @self.server.get_prompt()
+        async def handle_get_prompt(
+            name: str, arguments: dict[str, str] | None
+        ) -> GetPromptResult:
+            return guides.get_prompt(name, arguments, self.read_only)
+
+    async def read_resource(self, uri: str) -> list[ReadResourceContents]:
+        if uri in guides.STATIC_RESOURCES:
+            return [ReadResourceContents(guides.STATIC_RESOURCES[uri], "text/markdown")]
+        if uri == guides.TREE_URI:
+            # Through the STA worker like a tool call (busy and time limits apply).
+            result = await self.call_tool("catia_get_tree", {})
+            if result.isError:
+                envelope = result.structuredContent or {}
+                raise RuntimeError(
+                    f"{envelope.get('code', 'ERROR')}: {envelope.get('message', 'tree not read')}"
+                )
+            text = "\n".join(getattr(item, "text", "") for item in result.content)
+            return [ReadResourceContents(text, "application/json")]
+        raise ValueError(f"Unknown resource: {uri}")
 
     def status(self) -> dict[str, Any]:
         """Server state read without the STA worker (never touches COM)."""
@@ -323,6 +409,9 @@ class CATIAMCPServer:
                 self.connection.ensure_connected()
             stage = "connect" if name == "catia_connect" else "execute"
             result = module.execute(name, arguments)
+            if name in STRUCTURED_TOOLS and isinstance(result, (str, CallToolResult)):
+                logger.info("Tool result: %s (structured)", name)
+                return structured_success(name, result)
             if isinstance(result, CallToolResult):  # e.g. text plus an image
                 logger.info("Tool result: %s (%d content items)", name, len(result.content))
                 return result
@@ -400,6 +489,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Expose only inspection and measurement tools; nothing can be created, "
         "modified, saved or exported (also: CATIA_MCP_READ_ONLY=1)",
     )
+    parser.add_argument(
+        "--enable-script-tool",
+        action="store_true",
+        help="Add catia_run_vbscript (runs VBScript inside CATIA; can change or delete "
+        "anything). Never available with --read-only.",
+    )
     return parser.parse_args(argv)
 
 
@@ -414,9 +509,15 @@ def main(argv: list[str] | None = None) -> None:
         from catia_mcp.http_transport import check_bind
 
         check_bind(args.host, args.token)
-        asyncio.run(CATIAMCPServer(args.read_only).run_http(args.host, args.port, args.token))
+        if args.enable_script_tool and os.environ.get("CATIA_MCP_ALLOW_SCRIPT_HTTP") != "1":
+            raise SystemExit(
+                "--enable-script-tool over --http lets any client holding the token run code "
+                "on this machine; set CATIA_MCP_ALLOW_SCRIPT_HTTP=1 to accept that."
+            )
+        server = CATIAMCPServer(args.read_only, enable_script=args.enable_script_tool)
+        asyncio.run(server.run_http(args.host, args.port, args.token))
         return
-    asyncio.run(CATIAMCPServer(args.read_only).run())
+    asyncio.run(CATIAMCPServer(args.read_only, enable_script=args.enable_script_tool).run())
 
 
 if __name__ == "__main__":
