@@ -242,10 +242,20 @@ class SketcherTools:
             },
             {
                 "name": "catia_sketch_get_geometry",
-                "description": "List all geometry elements in the active sketch with their indices and types.",
+                "description": (
+                    "Read a sketch without opening it: every geometry element with its index "
+                    "(the geometry_index of catia_sketch_constraint), type, coordinates in mm "
+                    "(line ends, circle centre and radius, points) and construction flag, plus "
+                    "its constraints. Without sketch_name it reads the sketch open for editing."
+                ),
                 "inputSchema": {
                     "type": "object",
-                    "properties": {},
+                    "properties": {
+                        "sketch_name": {
+                            "type": "string",
+                            "description": "Sketch name from catia_get_tree, e.g. 'Sketch.2' (any body or geometrical set)",
+                        },
+                    },
                 },
             },
         ]
@@ -290,7 +300,7 @@ class SketcherTools:
             case "catia_sketch_constraint":
                 return self._add_constraint(arguments)
             case "catia_sketch_get_geometry":
-                return self._get_geometry()
+                return self._get_geometry(arguments.get("sketch_name"))
             case _:
                 raise ValueError(f"Unknown sketcher tool: {tool_name}")
 
@@ -614,25 +624,157 @@ class SketcherTools:
 
         return f"{constraint_type.capitalize()} constraint '{cst.Name}' added"
 
-    def _get_geometry(self) -> str:
-        self._ensure_sketch_open()
-        sketch = self._active_sketch
-        geom = sketch.GeometricElements
+    # Late binding cannot fill caller arrays (GetCoordinates, GetCenter);
+    # VBScript through Evaluate can. Field-checked on V5R20 on a closed sketch.
+    _VBS_GEOMETRY = (
+        "Function catia_mcp_geo(e)\n"
+        "    Dim t, c(1), a(1), b(1)\n"
+        "    t = TypeName(e)\n"
+        "    On Error Resume Next\n"
+        "    Select Case t\n"
+        "        Case \"Point2D\", \"ControlPoint2D\"\n"
+        "            e.GetCoordinates c\n"
+        "            catia_mcp_geo = Array(t, c(0), c(1))\n"
+        "        Case \"Line2D\"\n"
+        "            e.StartPoint.GetCoordinates a\n"
+        "            e.EndPoint.GetCoordinates b\n"
+        "            catia_mcp_geo = Array(t, a(0), a(1), b(0), b(1))\n"
+        "        Case \"Circle2D\"\n"
+        "            e.GetCenter c\n"
+        "            catia_mcp_geo = Array(t, c(0), c(1), e.Radius)\n"
+        "        Case Else\n"
+        "            catia_mcp_geo = Array(t)\n"
+        "    End Select\n"
+        "    If Err.Number <> 0 Then catia_mcp_geo = Array(t)\n"
+        "End Function\n"
+    )
+    _CST_NAMES = {
+        0: "fix", 1: "distance", 2: "coincidence", 3: "concentricity", 4: "tangency",
+        5: "length", 6: "angle", 7: "planar_angle", 8: "parallelism",
+        9: "axis_parallelism", 10: "horizontality", 11: "perpendicularity",
+        12: "axis_perpendicularity", 13: "verticality", 14: "radius", 15: "symmetry",
+        16: "midpoint", 17: "equidistance", 18: "major_radius", 19: "minor_radius",
+    }
 
+    def _find_sketch(self, name: str) -> Any:
+        part = self.conn.get_active_part()
+        seen = []
+        for i in range(1, part.Bodies.Count + 1):
+            sketches = part.Bodies.Item(i).Sketches
+            for j in range(1, sketches.Count + 1):
+                sketch = sketches.Item(j)
+                seen.append(str(sketch.Name))
+                if str(sketch.Name) == name:
+                    return sketch
+
+        def in_geosets(collection: Any, depth: int = 0) -> Any:
+            for i in range(1, collection.Count + 1):
+                geoset = collection.Item(i)
+                try:
+                    sketches = geoset.HybridSketches
+                    for j in range(1, sketches.Count + 1):
+                        sketch = sketches.Item(j)
+                        seen.append(str(sketch.Name))
+                        if str(sketch.Name) == name:
+                            return sketch
+                except Exception:
+                    pass
+                if depth < 5:
+                    found = in_geosets(geoset.HybridBodies, depth + 1)
+                    if found is not None:
+                        return found
+            return None
+
+        found = in_geosets(part.HybridBodies)
+        if found is None:
+            raise ValueError(
+                f"No sketch named '{name}' in the active part. Sketches: "
+                f"{', '.join(seen) or 'none'}."
+            )
+        return found
+
+    def _is_open(self, sketch: Any) -> bool:
+        if self._active_sketch is None:
+            return False
+        if sketch is self._active_sketch:
+            return True
+        try:
+            return str(sketch.Name) == str(self._active_sketch.Name)
+        except Exception:
+            return False
+
+    def _get_geometry(self, sketch_name: str | None = None) -> str:
+        if sketch_name:
+            sketch = self._find_sketch(sketch_name)
+        elif self._active_sketch is not None:
+            sketch = self._active_sketch
+        else:
+            raise ValueError(
+                "No sketch is open for editing: pass sketch_name (names from catia_get_tree)."
+            )
+        app = self.conn.app
+        geom = sketch.GeometricElements
         elements = []
         for i in range(1, geom.Count + 1):
             elem = geom.Item(i)
-            info = {
-                "index": i,
-                "name": elem.Name,
-            }
-            # Try to get the geometry type
+            info: dict[str, Any] = {"index": i, "name": str(elem.Name)}
             try:
-                info["type"] = elem.GeometricType
+                values = list(app.SystemService.Evaluate(
+                    self._VBS_GEOMETRY, 0, "catia_mcp_geo", [elem]
+                ))
+            except Exception:
+                values = ["unknown"]
+            kind = str(values[0])
+            info["type"] = {
+                "Line2D": "line", "Circle2D": "circle", "Point2D": "point",
+                "ControlPoint2D": "control_point", "Axis2D": "axis", "Spline2D": "spline",
+                "Ellipse2D": "ellipse",
+            }.get(kind, kind)
+            nums = [round(float(v), 6) + 0.0 for v in values[1:]]
+            if kind == "Line2D" and len(nums) == 4:
+                info["start_mm"], info["end_mm"] = nums[0:2], nums[2:4]
+            elif kind == "Circle2D" and len(nums) == 3:
+                info["center_mm"], info["radius_mm"] = nums[0:2], nums[2]
+            elif kind in ("Point2D", "ControlPoint2D") and len(nums) == 2:
+                info["point_mm"] = nums
+            try:
+                info["construction"] = bool(elem.Construction)
             except Exception:
                 pass
             elements.append(info)
 
-        if not elements:
-            return "No geometry elements in the active sketch"
-        return json.dumps(elements, indent=2)
+        constraints = []
+        csts = sketch.Constraints
+        for i in range(1, csts.Count + 1):
+            cst = csts.Item(i)
+            row: dict[str, Any] = {"name": str(cst.Name)}
+            try:
+                kind = int(cst.Type)
+                row["type"] = self._CST_NAMES.get(kind, f"type {kind}")
+            except Exception:
+                pass
+            try:
+                # Raw CatConstraintStatus: its meaning on R20 is not field-checked.
+                row["status_code"] = int(cst.Status)
+            except Exception:
+                pass
+            try:
+                row["value"] = round(float(cst.Dimension.Value), 6)
+            except Exception:
+                pass
+            constraints.append(row)
+
+        return json.dumps(
+            {
+                "sketch": str(sketch.Name),
+                "open_for_editing": self._is_open(sketch),
+                "note": (
+                    "Points marked construction are the end points CATIA adds to lines; "
+                    "index is the geometry_index of catia_sketch_constraint."
+                ),
+                "elements": elements,
+                "constraints": constraints,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )

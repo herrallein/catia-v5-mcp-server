@@ -26,6 +26,19 @@ All notable changes to this project are documented here.
   lengths are unit-checked against the curve's own points. Field-checked
   on V5R20 against hand values (planar 1699.04 mm2, hole wall 251.327 mm2,
   240-degree R10 arc 41.8879 mm).
+- **Inspection tools** (read-only, also in `--read-only` mode):
+  `catia_get_tree`, `catia_check_part`, `catia_capture_view` (returns the
+  3D view to the agent as an MCP image; tools may now return a full
+  `CallToolResult`), `catia_activate_document`, `catia_measure_angle`.
+- `catia_sketch_get_geometry` reads a closed sketch by `sketch_name`, with
+  coordinates, construction flags and constraints.
+- `catia_list_faces` / `catia_list_edges`: `detail`, filters (`surface`,
+  `normal`, `min_area_mm2`; `curve`, `direction`, `min_length_mm`) and
+  `limit`; the answer is now an object with `total` and the list.
+- `catia_get_parameters`: type, display text and `limit`;
+  `catia_get_inertia`: `material_density_kg_m3`.
+- New error class for field-checked automation limits
+  (`UNSUPPORTED_CAPABILITY` with a specific message).
 
 ### Fixed
 - **Features CATIA cannot compute no longer report success** (pad, shaft,
