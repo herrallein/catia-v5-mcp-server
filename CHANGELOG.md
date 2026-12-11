@@ -37,6 +37,22 @@ All notable changes to this project are documented here.
   `limit`; the answer is now an object with `total` and the list.
 - `catia_get_parameters`: type, display text and `limit`;
   `catia_get_inertia`: `material_density_kg_m3`.
+- **Agent evaluation (Faz 5)**: `evals/tasks.jsonl` (nine modelling tasks
+  and three read-only inspection tasks, each with checks on the resulting
+  model and the answer) and `evals/run_eval.py`, which runs them through
+  `claude -p` with only this server and reports success, tool calls, tool
+  errors, time and cost per task.
+- **Found by the evaluation**: `catia_add_component(document_name)` inserts
+  an open (also unsaved) Part/Product document, the way to assemble parts
+  modelled in the same session on V5R20, where a part made with
+  `catia_add_new_part` cannot be activated; `catia_drawing_add_view` takes
+  `plane="isometric"` (`DefineIsometricView`); `catia_capture_view(fit=true)`
+  fits a drawing sheet instead of refusing it.
+- **`--protect-open-documents`** (`CATIA_MCP_PROTECT_OPEN_DOCUMENTS=1`):
+  the server changes only documents it created; the user's documents, open
+  before or opened later, are refused (`PROTECTED_DOCUMENT`), also as an
+  assembly component and for `overwrite=true`; fails closed when the active
+  document is unknown; excludes `--enable-script-tool`.
 - **MCP surface (Faz 4)**: resources `catia://guide/workflows`,
   `catia://guide/v5r20-limits`, `catia://active/tree`; prompts
   `catia_model_part`, `catia_inspect_part` (the only one in read-only mode),

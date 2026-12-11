@@ -57,8 +57,11 @@ catia_gsd_thick_surface or catia_gsd_close_surface turns surfaces into a
 solid in the active body. catia_gsd_list_elements gives the names.
 
 ## Assembly (product)
-catia_new_product(name), catia_add_new_part (an empty CATPart component) or
-catia_add_component(file), catia_list_components (positions in mm),
+Model each part first as its own document (catia_new_part, sketch, pad ...),
+then catia_new_product(name) and catia_add_component(document_name=
+"Part.CATPart") for each; on V5R20 a part made with catia_add_new_part cannot
+be activated, so it cannot get geometry. catia_add_component(file_path) adds a
+saved file. catia_list_components (positions in mm),
 catia_fix_constraint on the base, then catia_coincidence_constraint /
 catia_offset_constraint / catia_angle_constraint between planar or linear
 elements, catia_move_component for a relative move, catia_list_constraints
@@ -68,7 +71,8 @@ part), catia_kin_drive_mechanism, catia_kin_get_mechanism_info.
 
 ## Drawing
 Keep the part open. catia_new_drawing, catia_drawing_add_view(part, plane
-or Face.N) for the front view, catia_drawing_projection_view for the others,
+or Face.N) for the front view, catia_drawing_add_view(plane="isometric") for
+an isometric view, catia_drawing_projection_view for the others,
 catia_drawing_section_view, catia_drawing_detail_view. Dimensions of
 generated geometry come only from 3D sketch constraints:
 catia_drawing_generate_dimensions. Text and tables:

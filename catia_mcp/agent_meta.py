@@ -142,7 +142,8 @@ release limits: catia://guide/v5r20-limits.
 do. CATIA_NOT_RUNNING: ask the user to start CATIA. CATIA_BUSY_OR_BLOCKED: a dialog may be \
 open in CATIA; call catia_status and ask the user to close it; do not repeat the call \
 blindly. READ_ONLY_MODE: the server was started with --read-only and only inspection tools \
-exist.
+exist. PROTECTED_DOCUMENT: the server only changes documents it created (the user's are \
+protected); create a new document.
 """
 
 STATUS_DEFINITION: dict[str, Any] = {

@@ -549,8 +549,24 @@ class Suite:
         pdf = self.out / "drawing.pdf"
         if pdf.exists():
             pdf.unlink()
+        # an open, unsaved part goes into an assembly and keeps its window
+        await self.new_document("catia_new_product")
+        await self.call("catia_add_component", {"document_name": part})
+        comps = await self.call("catia_list_components")
+        if [c["part_number"] for c in comps] != [part.split(".")[0]]:
+            raise SuiteFailure(f"open part not added as a component: {comps}")
+
         await self.new_document("catia_new_drawing")
         await self.call("catia_drawing_add_view", {"part_name": part, "plane": "xy"})
+        await self.call(
+            "catia_drawing_add_view", {"part_name": part, "plane": "isometric", "name": "Iso"}
+        )
+        views = (await self.call("catia_get_tree"))["sheets"][0]["views"]
+        if "Iso" not in views:
+            raise SuiteFailure(f"isometric view missing: {views}")
+        fitted = await self.s.call_tool("catia_capture_view", {"fit": True})
+        if fitted.isError or "sheet fitted" not in payload(fitted):
+            raise SuiteFailure(f"drawing sheet not fitted: {payload(fitted)}")
         exported = await self.call("catia_export", {"file_path": str(pdf)}, ok=None)
         if isinstance(exported, dict) and exported.get("ok") is False:
             # V5R20: no PDF through automation; the tool must say so plainly.
@@ -559,10 +575,43 @@ class Suite:
         elif not pdf.read_bytes().startswith(b"%PDF"):
             raise SuiteFailure("drawing export is not a PDF")
 
+    async def scenario_protection(self) -> None:
+        """--protect-open-documents: only the server's own documents are changed."""
+        older = await self.new_part()  # open before the protected server starts
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "catia_mcp", "--protect-open-documents"],
+            env=self.read_only_params.env,
+        )
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as guarded:
+                await guarded.initialize()
+                refused = payload(await guarded.call_tool("catia_create_sketch", {"plane": "xy"}))
+                if refused.get("code") != "PROTECTED_DOCUMENT":
+                    raise SuiteFailure(f"protected document was not refused: {refused}")
+                made = await guarded.call_tool("catia_new_part", {})
+                if made.isError:
+                    raise SuiteFailure(f"new part refused: {payload(made)}")
+                newer = (await self.call("catia_get_active_document_info"))["name"]
+                self.created.append(newer)
+                sketch = await guarded.call_tool("catia_create_sketch", {"plane": "xy"})
+                if sketch.isError:
+                    raise SuiteFailure(f"a new document was refused: {payload(sketch)}")
+                await guarded.call_tool("catia_close_sketch", {})
+                status = payload(await guarded.call_tool("catia_status", {}))
+                if status["data"]["own_documents"] != [newer]:
+                    raise SuiteFailure(f"own documents wrong: {status}")
+                foreign = payload(await guarded.call_tool(
+                    "catia_add_component", {"document_name": older}))
+                if foreign.get("code") != "PROTECTED_DOCUMENT":
+                    raise SuiteFailure(f"foreign component not refused: {foreign}")
+        if newer == older:
+            raise SuiteFailure("catia_new_part did not make a new document")
+
 
 SCENARIOS = [
     "agent_interface", "box", "export", "features", "assembly", "kinematics", "inspection",
-    "workflow", "surface",
+    "workflow", "surface", "protection",
 ]
 
 

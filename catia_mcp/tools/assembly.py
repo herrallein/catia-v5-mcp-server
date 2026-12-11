@@ -63,8 +63,13 @@ class AssemblyTools:
             {
                 "name": "catia_add_component",
                 "description": (
-                    "Add an existing CATPart or CATProduct file as a component in the active assembly. "
-                    "The component is inserted at the origin."
+                    "Add a component to the active assembly, at the origin: a .CATPart or "
+                    ".CATProduct file (file_path), or a Part/Product document already open "
+                    "in CATIA (document_name, e.g. 'Bracket.CATPart', saved or not). The "
+                    "second is the way to assemble parts you model now: on V5R20 a part "
+                    "made with catia_add_new_part cannot become the active document, so "
+                    "it cannot be sketched; model each part with catia_new_part first, "
+                    "then add it with document_name. Give exactly one of the two."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -73,15 +78,24 @@ class AssemblyTools:
                             "type": "string",
                             "description": "Full path to the .CATPart or .CATProduct file to add",
                         },
+                        "document_name": {
+                            "type": "string",
+                            "description": (
+                                "Name of an open Part or Product document to add "
+                                "(from catia_list_documents)"
+                            ),
+                        },
                     },
-                    "required": ["file_path"],
                 },
             },
             {
                 "name": "catia_add_new_part",
                 "description": (
                     "Create a new empty Part directly inside the active assembly. "
-                    "Returns the name of the created component."
+                    "Returns the name of the created component. On V5R20 such a part "
+                    "cannot become the active document, so no geometry can be added to it "
+                    "through these tools: to assemble parts with geometry, model them with "
+                    "catia_new_part and insert them with catia_add_component(document_name)."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -250,6 +264,10 @@ class AssemblyTools:
     def execute(self, tool_name: str, arguments: dict[str, Any]) -> str:
         match tool_name:
             case "catia_add_component":
+                if bool(arguments.get("file_path")) == bool(arguments.get("document_name")):
+                    raise ValueError("Give exactly one of file_path and document_name.")
+                if arguments.get("document_name"):
+                    return self._add_open_document(arguments["document_name"])
                 return self._add_component(arguments["file_path"])
             case "catia_add_new_part":
                 return self._add_new_part(arguments.get("name"))
@@ -287,6 +305,39 @@ class AssemblyTools:
         names = [str(products.Item(i).Name) for i in range(before + 1, products.Count + 1)]
         self.conn.refresh_display()
         return f"Added {added} component(s) from {path}: {', '.join(names)} (at the origin)."
+
+    def _add_open_document(self, name: str) -> str:
+        """Insert an open Part/Product document as a component (Products.AddComponent,
+        field-checked on V5R20: the part keeps its own window and stays editable)."""
+        product = self.conn.get_active_product()
+        docs = self.conn.documents
+        source = None
+        names = []
+        for i in range(1, docs.Count + 1):
+            doc = docs.Item(i)
+            doc_name = str(doc.Name)
+            if doc_name.lower().endswith((".catpart", ".catproduct")):
+                names.append(doc_name)
+                if doc_name == name:
+                    source = doc
+        if source is None:
+            raise LookupError(
+                f"No open Part or Product document named '{name}'. Open ones: "
+                f"{', '.join(names) or 'none'}."
+            )
+        if str(source.Name) == str(self.conn.active_document.Name):
+            raise ValueError("A product cannot be added to itself.")
+        products = product.Products
+        before = products.Count
+        component = products.AddComponent(source.Product)
+        if products.Count != before + 1:
+            raise RuntimeError(f"CATIA did not add '{name}' to the assembly.")
+        self.conn.refresh_display()
+        return (
+            f"Added '{name}' as component '{component.Name}' (at the origin). The part "
+            "keeps its own window: edit it after catia_activate_document, then come back "
+            "to the assembly."
+        )
 
     def _unique_part_number(self, base: str) -> str:
         taken = set()

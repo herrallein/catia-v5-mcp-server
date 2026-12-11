@@ -446,15 +446,19 @@ class InspectionTools:
         viewer = self.conn.active_window.ActiveViewer
         viewpoint = None
         saved = None
+        flat = False  # a drawing sheet: 2D window, fit only
         if view or fit:
             try:
                 viewpoint = viewer.Viewpoint3D
             except Exception as error:
-                raise ValueError(
-                    f"The active window of '{doc_name}' is not a 3D view, so 'view' and 'fit' "
-                    "do not apply; call again without them."
-                ) from error
-            if not keep_view:
+                if view or not doc_name.lower().endswith(".catdrawing"):
+                    raise ValueError(
+                        f"The active window of '{doc_name}' is not a 3D view, so 'view' does "
+                        "not apply; call again without it (on a drawing, fit=true fits the "
+                        "sheet)."
+                    ) from error
+                flat = True
+            if not keep_view and not flat:
                 saved = [
                     float(v)
                     for v in self.conn.app.SystemService.Evaluate(
@@ -492,7 +496,9 @@ class InspectionTools:
                     logger.exception("Could not put the camera back after a capture")
                     saved = None
         width, height = struct.unpack(">II", png[16:24])
-        if saved is not None:
+        if flat:
+            camera = "sheet fitted in its window (a 2D view is not put back)"
+        elif saved is not None:
             camera = "camera put back"
         elif view or fit:
             camera = (
@@ -548,7 +554,8 @@ class InspectionTools:
         raise UnsupportedOperationError(
             f"CATIA did not make '{name}' the active document (still '{active()}'): it is "
             "most likely open only as a component of an assembly, which has no window of its "
-            "own. Automation cannot activate it on V5R20. Work on it through the assembly "
-            "tools, or ask the user to open it in its own window (right-click > Open in New "
-            "Window) and call again. Nothing changed."
+            "own. Automation cannot activate it on V5R20. To give a part of an assembly "
+            "geometry, model it as its own document (catia_new_part) and insert it with "
+            "catia_add_component(document_name); or ask the user to open it in its own "
+            "window (right-click > Open in New Window) and call again. Nothing changed."
         )
