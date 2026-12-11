@@ -68,8 +68,32 @@ DESTRUCTIVE_TOOLS = frozenset(
         "catia_split_solid",
         "catia_gsd_split",
         "catia_gsd_trim",
+        "catia_run_vbscript",
     }
 )
+
+# Read-only tools answer with structuredContent following OUTPUT_SCHEMA (the
+# text content stays as it was). catia_capture_view answers with an image.
+STRUCTURED_TOOLS = READ_ONLY_TOOLS - {"catia_capture_view"}
+
+OUTPUT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "description": "Result envelope: ok, code, message; the tool's answer is in data "
+    "(a list answer is in data.items).",
+    "properties": {
+        "ok": {"type": "boolean"},
+        "code": {"type": "string"},
+        "operation_id": {"type": "string"},
+        "tool": {"type": "string"},
+        "message": {"type": "string"},
+        "data": {"type": "object"},
+        "effects": {"type": "object"},
+        "diagnostics": {"type": "array"},
+        "warnings": {"type": "array", "items": {"type": "string"}},
+        "recovery": {"type": "object"},
+    },
+    "required": ["ok", "code", "tool", "message", "data"],
+}
 
 # Write tools whose repeated call with the same arguments leaves the same state.
 IDEMPOTENT_TOOLS = frozenset(
@@ -112,6 +136,8 @@ their unit (volume_mm3, mass_kg).
 catia_delete_feature removes a feature by name. Never save, close or \
 overwrite the user's files unless asked; save/export refuse to overwrite an existing file \
 unless overwrite=true.
+- Recipes for parts, surfaces, assemblies and drawings: resource catia://guide/workflows; \
+release limits: catia://guide/v5r20-limits.
 - Failures return JSON with ok=false, code and message; read the message, it says what to \
 do. CATIA_NOT_RUNNING: ask the user to start CATIA. CATIA_BUSY_OR_BLOCKED: a dialog may be \
 open in CATIA; call catia_status and ask the user to close it; do not repeat the call \
@@ -148,6 +174,8 @@ def finalize_definition(definition: dict[str, Any]) -> dict[str, Any]:
     name = result["name"]
     result.setdefault("title", tool_title(name))
     read_only = name in READ_ONLY_TOOLS
+    if name in STRUCTURED_TOOLS:
+        result.setdefault("outputSchema", OUTPUT_SCHEMA)
     result["annotations"] = ToolAnnotations(
         readOnlyHint=read_only,
         destructiveHint=False if read_only else name in DESTRUCTIVE_TOOLS,

@@ -37,10 +37,14 @@ class SuiteFailure(AssertionError):
 
 
 def payload(result: Any) -> Any:
-    """structuredContent, else JSON text, else the plain text."""
-    if result.structuredContent is not None:
-        return result.structuredContent
+    """The text answer (JSON parsed), as an agent reads it; else structuredContent.
+
+    Read-only tools also send an envelope as structuredContent (checked
+    against their outputSchema by the MCP client); their text is unchanged.
+    """
     text = "\n".join(getattr(item, "text", "") for item in result.content)
+    if not text and result.structuredContent is not None:
+        return result.structuredContent
     try:
         return json.loads(text)
     except ValueError:
@@ -53,10 +57,13 @@ def close(actual: float, expected: float, what: str) -> None:
 
 
 class Suite:
-    def __init__(self, session: ClientSession, out: Path, read_only_params: Any) -> None:
+    def __init__(
+        self, session: ClientSession, out: Path, read_only_params: Any, script_params: Any = None
+    ) -> None:
         self.s = session
         self.out = out
         self.read_only_params = read_only_params
+        self.script_params = script_params
         self.log: list[dict[str, Any]] = []
         self.created: list[str] = []
 
@@ -497,9 +504,65 @@ class Suite:
             raise SuiteFailure(f"part not healthy after the workflow: {health}")
 
 
+    async def scenario_surface(self) -> None:
+        """Resources, prompts, structured output, the opt-in script tool, drawing PDF."""
+        resources = {str(r.uri) for r in (await self.s.list_resources()).resources}
+        if resources != {"catia://guide/workflows", "catia://guide/v5r20-limits",
+                         "catia://active/tree"}:
+            raise SuiteFailure(f"resources: {resources}")
+        guide = (await self.s.read_resource("catia://guide/workflows")).contents[0].text
+        if "catia_create_sketch" not in guide:
+            raise SuiteFailure("workflow guide is empty")
+        prompts = {p.name for p in (await self.s.list_prompts()).prompts}
+        if prompts != {"catia_model_part", "catia_inspect_part", "catia_make_drawing"}:
+            raise SuiteFailure(f"prompts: {prompts}")
+        prompt = await self.s.get_prompt("catia_model_part", {"description": "a 20 mm cube"})
+        if "a 20 mm cube" not in prompt.messages[0].content.text:
+            raise SuiteFailure("prompt argument not filled in")
+
+        part = await self.new_part()
+        await self.call("catia_create_sketch", {"plane": "xy"})
+        await self.call("catia_sketch_rectangle", {"x1": 0, "y1": 0, "x2": 20, "y2": 10})
+        await self.close_sketch()
+        await self.call("catia_pad", {"height": 5})
+        tree = json.loads((await self.s.read_resource("catia://active/tree")).contents[0].text)
+        if part.split(".")[0] not in json.dumps(tree):
+            raise SuiteFailure(f"tree resource: {str(tree)[:300]}")
+        # the MCP client validates structuredContent against outputSchema
+        listed = await self.s.call_tool("catia_list_documents", {})
+        items = listed.structuredContent["data"]["items"]
+        if [d["name"] for d in items] != await self.documents():
+            raise SuiteFailure("structured list differs from the text answer")
+
+        async with stdio_client(self.script_params) as (read, write):
+            async with ClientSession(read, write) as scripted:
+                await scripted.initialize()
+                code = "Function Main(n)\n Main = CATIA.Documents.Count + n\nEnd Function"
+                answer = payload(await scripted.call_tool(
+                    "catia_run_vbscript", {"code": code, "args": [100]}
+                ))
+                if answer.get("result") != 100 + len(items):
+                    raise SuiteFailure(f"script result: {answer}")
+        if "catia_run_vbscript" in {t.name for t in (await self.s.list_tools()).tools}:
+            raise SuiteFailure("script tool listed without the flag")
+
+        pdf = self.out / "drawing.pdf"
+        if pdf.exists():
+            pdf.unlink()
+        await self.new_document("catia_new_drawing")
+        await self.call("catia_drawing_add_view", {"part_name": part, "plane": "xy"})
+        exported = await self.call("catia_export", {"file_path": str(pdf)}, ok=None)
+        if isinstance(exported, dict) and exported.get("ok") is False:
+            # V5R20: no PDF through automation; the tool must say so plainly.
+            if exported.get("code") != "UNSUPPORTED_CAPABILITY" or pdf.exists():
+                raise SuiteFailure(f"PDF refusal is unclear: {exported}")
+        elif not pdf.read_bytes().startswith(b"%PDF"):
+            raise SuiteFailure("drawing export is not a PDF")
+
+
 SCENARIOS = [
     "agent_interface", "box", "export", "features", "assembly", "kinematics", "inspection",
-    "workflow",
+    "workflow", "surface",
 ]
 
 
@@ -510,11 +573,14 @@ async def run(out: Path, only: list[str]) -> dict[str, Any]:
     ro_params = StdioServerParameters(
         command=sys.executable, args=["-m", "catia_mcp", "--read-only"], env=env
     )
+    script_params = StdioServerParameters(
+        command=sys.executable, args=["-m", "catia_mcp", "--enable-script-tool"], env=env
+    )
     report: dict[str, Any] = {"scenarios": {}, "started": time.strftime("%Y-%m-%d %H:%M:%S")}
     async with stdio_client(write_params) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
-            suite = Suite(session, out, ro_params)
+            suite = Suite(session, out, ro_params, script_params)
             status = await suite.call("catia_status")
             if status["data"]["worker_busy"]:
                 raise SuiteFailure("server busy at start")

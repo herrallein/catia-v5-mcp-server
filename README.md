@@ -77,6 +77,11 @@ This MCP server exposes **121 tools** that let an AI agent:
   (`AddNewRib`/`AddNewSlot`, volumes equal to pi r^2 L); sketch constraint
   status 0 = satisfied, 1 = in conflict; `CreateLine` adds no corner
   constraints, so rectangles get four coincidences.
+  Faz 4, live-checked on R20: `ExportData(path, "pdf")` on a drawing returns
+  without error and writes no file, so `catia_export` answers PDF with
+  `UNSUPPORTED_CAPABILITY` there (print to PDF in CATIA instead);
+  `SystemService.Evaluate` runs agent VBScript with `CATIA` as the global
+  object.
 - **V5R21 (2011)**: connection, diagnostics, parameters, views, screenshots
   and saving confirmed through the server, with no cache issue (issue #18).
   On this release, sketch point coordinates cannot be read through late
@@ -308,6 +313,25 @@ hash-pinned dependency lock file.
   PNG files.
 - **Log**: `%LOCALAPPDATA%\catia-mcp\catia_mcp.log` (rotating, 5 MB × 3), or
   `CATIA_MCP_LOG`.
+- **Resources** (attach with `@` in Claude Code): `catia://guide/workflows`
+  (tool recipes for parts, surfaces, assemblies, drawings, parameters),
+  `catia://guide/v5r20-limits` (limits found in live tests),
+  `catia://active/tree` (the active document's tree now, like
+  `catia_get_tree`).
+- **Prompts** (slash commands in Claude Code): `catia_model_part`
+  (description → a verified part), `catia_inspect_part` (read-only summary,
+  the only prompt in `--read-only` mode), `catia_make_drawing`.
+- **Structured output**: read-only tools declare an `outputSchema` and send
+  `structuredContent` (`ok`, `code`, `message`, `data`; a list answer is in
+  `data.items`) next to their unchanged text answer. Feature tools answer
+  with the same envelope as JSON text. `catia_capture_view` returns an image.
+- **Script escape hatch** (off by default): `--enable-script-tool` adds
+  `catia_run_vbscript`, which runs a VBScript function inside CATIA through
+  `SystemService.Evaluate` (`CATIA` is the global object) and returns its
+  value. It is arbitrary code execution on this machine; it never exists in
+  `--read-only` mode, and with `--http` it also needs
+  `CATIA_MCP_ALLOW_SCRIPT_HTTP=1`. MsgBox/InputBox are refused (a dialog
+  would block CATIA).
 
 ### 4. Start CATIA V5
 
@@ -356,21 +380,25 @@ catia-v5-mcp-server/
 ├── catia_mcp/
 │   ├── __init__.py
 │   ├── __main__.py          # python -m catia_mcp entry point
-│   ├── server.py            # MCP Server — tool registration & routing
+│   ├── server.py            # MCP Server — tool registration & routing, catia_status
+│   ├── agent_meta.py        # Server instructions, annotations, output schema, error codes
+│   ├── guides.py            # MCP resources (workflows, V5R20 limits, active tree) and prompts
 │   ├── connection.py        # COM connection manager (win32com)
 │   ├── http_transport.py    # Optional remote access (Streamable HTTP + token)
 │   └── tools/
 │       ├── __init__.py
 │       ├── document.py      # Document management (9 tools)
 │       ├── sketcher.py      # 2D Sketch tools (11 tools)
-│       ├── part_design.py   # 3D Part Design features, bodies & Booleans (27 tools)
+│       ├── part_design.py   # 3D Part Design features, bodies & Booleans, rib/slot, undo (30 tools)
 │       ├── gsd.py           # Generative Shape Design — wireframe & surfaces (24 tools)
 │       ├── assembly.py      # Assembly/Product tools (9 tools)
-│       ├── measurement.py   # Measurement & analysis (6 tools)
+│       ├── measurement.py   # Measurement, parameters & update (8 tools)
 │       ├── drawing.py       # Drafting: drawings, views, dimensions, text & tables (11 tools)
 │       ├── knowledge.py     # Knowledgeware: parameters, formulas, design tables (5 tools)
 │       ├── kinematics.py    # DMU Kinematics: revolute & prismatic joints, mechanisms (4 tools)
 │       ├── diagnostics.py   # Installation diagnostics (1 tool)
+│       ├── inspection.py    # Tree, health check, view capture, document switch (4 tools)
+│       ├── script.py        # Optional VBScript escape hatch, --enable-script-tool (1 tool)
 │       └── export.py        # Export & view control (4 tools)
 ├── pyproject.toml
 ├── requirements.txt

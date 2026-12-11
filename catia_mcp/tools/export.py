@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
+from catia_mcp.agent_meta import UnsupportedOperationError
 from catia_mcp.connection import CATIAConnection
 from catia_mcp.files import OVERWRITE_PROPERTY, output_target, size_text
 from catia_mcp.imaging import bmp_size, bmp_to_png
@@ -54,7 +55,8 @@ class ExportTools:
                 "description": (
                     "Export the active document to a file. "
                     "Supported formats: STEP (.stp), IGES (.igs), STL (.stl), "
-                    "3DXML (.3dxml), VRML (.wrl), CGR (.cgr), PDF (drawings only). "
+                    "3DXML (.3dxml), VRML (.wrl), CGR (.cgr), PDF (drawings only; on "
+                    "V5R20 CATIA writes no PDF through automation and the tool says so). "
                     "Fails if the file was not written."
                 ),
                 "inputSchema": {
@@ -84,7 +86,8 @@ class ExportTools:
                 "description": (
                     "Capture the current 3D view to an image file (.png, .jpg, .bmp, .tif). "
                     "The image has the size of the CATIA viewer window; width and height "
-                    "are accepted but not applied."
+                    "are accepted but not applied. To look at the model yourself use "
+                    "catia_capture_view, which returns the picture and leaves no file."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -172,8 +175,20 @@ class ExportTools:
                 f"Unsupported export format: '{fmt}'. Supported: {supported}"
             )
 
-        with output_target(file_path, overwrite) as path, self.conn.file_alerts_off():
-            doc.ExportData(path, FORMAT_MAP[fmt_key])
+        try:
+            with output_target(file_path, overwrite) as path, self.conn.file_alerts_off():
+                doc.ExportData(path, FORMAT_MAP[fmt_key])
+        except RuntimeError as error:
+            is_drawing = str(getattr(doc, "Name", "")).lower().endswith(".catdrawing")
+            if fmt_key == "pdf" and is_drawing and "was not written" in str(error):
+                # Field-checked on V5R20: ExportData(path, "pdf") on a drawing
+                # returns without error and writes nothing.
+                raise UnsupportedOperationError(
+                    "CATIA wrote no PDF: this release does not export drawings to PDF "
+                    "through automation (V5R20 behaves so). Ask the user to print the "
+                    "drawing to PDF in CATIA (File > Print), or save it as CATDrawing."
+                ) from error
+            raise
         return f"Exported to {path} ({size_text(path)}, format: {fmt_key.upper()})"
 
     # CatCaptureFormat: 2 = TIFF, 4 = BMP, 5 = JPEG (CATIA V5 has no PNG).

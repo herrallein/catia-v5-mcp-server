@@ -230,8 +230,10 @@ class MeasurementTools:
             {
                 "name": "catia_set_parameter",
                 "description": (
-                    "Set the value of a named parameter in the active part. "
-                    "Useful for parametric design modifications."
+                    "Set the value of an existing parameter of the active part (names from "
+                    "catia_get_parameters, e.g. 'PartBody\\Pad.1\\FirstLimit\\Length') "
+                    "and update; the old value is restored if the update fails. To create "
+                    "a new parameter use catia_create_parameter."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -250,7 +252,10 @@ class MeasurementTools:
             },
             {
                 "name": "catia_update_part",
-                "description": "Force update/rebuild of the active part. Recalculates all features.",
+                "description": (
+                    "Force update/rebuild of the active part. Recalculates all features. "
+                    "To find out which features are in error afterwards use catia_check_part."
+                ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {},

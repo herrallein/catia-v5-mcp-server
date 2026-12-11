@@ -57,7 +57,7 @@ def test_every_schema_is_closed_documented_and_api_compatible():
 
 def test_annotations_follow_the_tool_classes():
     tools = {tool.name: tool for tool in listed_tools()}
-    assert DESTRUCTIVE_TOOLS <= set(tools)
+    assert DESTRUCTIVE_TOOLS - {"catia_run_vbscript"} <= set(tools)  # opt-in tool
     assert IDEMPOTENT_TOOLS <= set(tools)
     assert READ_ONLY_TOOLS <= set(tools)
     for name, tool in tools.items():

@@ -489,8 +489,9 @@ class PartDesignTools:
             {
                 "name": "catia_mirror",
                 "description": (
-                    "Mirror a feature or body about a plane. "
-                    "Creates a symmetric copy of the geometry."
+                    "Mirror a solid feature or the body about a plane (Part Design Mirror). "
+                    "Creates a symmetric copy of the solid; for a wireframe or surface "
+                    "element use catia_gsd_symmetry."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -629,7 +630,8 @@ class PartDesignTools:
             },
             {
                 "name": "catia_list_features",
-                "description": "List all features in the active Part Body with their names and types.",
+                "description": "List all features in the active Part Body with their names and types. For the whole "
+                "part (all bodies, sketches, geometrical sets, up-to-date state) use catia_get_tree.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},

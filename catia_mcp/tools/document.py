@@ -131,7 +131,10 @@ class DocumentTools:
             },
             {
                 "name": "catia_list_documents",
-                "description": "List all open documents in CATIA V5 with their types and paths.",
+                "description": (
+                    "List all open documents in CATIA V5 with their types and paths. Switch "
+                    "the active one with catia_activate_document."
+                ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -140,8 +143,9 @@ class DocumentTools:
             {
                 "name": "catia_get_active_document_info",
                 "description": (
-                    "Get detailed info about the active CATIA document: "
-                    "name, type, path, part bodies, features, etc."
+                    "Get basic info about the active CATIA document: name, type, path, part "
+                    "bodies, features. catia_get_tree gives the full tree (sketches, "
+                    "geometrical sets, feature types, up-to-date state)."
                 ),
                 "inputSchema": {
                     "type": "object",
