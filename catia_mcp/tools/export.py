@@ -179,11 +179,17 @@ class ExportTools:
                 bmp_path = path + ".capture.bmp"
                 try:
                     viewer.CaptureToFile(4, bmp_path)
+                    if not os.path.isfile(bmp_path) or os.path.getsize(bmp_path) == 0:
+                        raise RuntimeError("CATIA reported success but wrote no capture image.")
                     with open(bmp_path, "rb") as handle:
                         bmp = handle.read()
+                    try:
+                        png = bmp_to_png(bmp)
+                        width, height = bmp_size(bmp)
+                    except ValueError as error:
+                        raise RuntimeError(f"Could not convert CATIA's capture: {error}") from error
                     with open(path, "wb") as handle:
-                        handle.write(bmp_to_png(bmp))
-                    width, height = bmp_size(bmp)
+                        handle.write(png)
                 finally:
                     if os.path.exists(bmp_path):
                         os.remove(bmp_path)

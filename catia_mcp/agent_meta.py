@@ -202,7 +202,6 @@ def classify_error(error: BaseException, tool: str) -> tuple[str, str]:
                 "tools before continuing."
             )
         return "UNSUPPORTED_CAPABILITY", _UNSUPPORTED.format(tool=tool, error=error)
-    if isinstance(error, (ValueError, KeyError)):
-        message = error.args[0] if isinstance(error, KeyError) and error.args else error
-        return "INVALID_ARGUMENT", str(message)
+    if isinstance(error, ValueError):
+        return "INVALID_ARGUMENT", str(error)
     return "OPERATION_FAILED", str(error)

@@ -229,6 +229,12 @@ class DocumentTools:
     def _save_document(self, file_path: str | None = None, overwrite: bool = False) -> str:
         doc = self.conn.active_document
         if file_path:
+            if not os.path.splitext(file_path)[1]:
+                raise ValueError(
+                    f"'{file_path}' has no extension; CATIA would pick its own file name. "
+                    "Give the full name, e.g. part.CATPart, assembly.CATProduct or "
+                    "drawing.CATDrawing."
+                )
             with output_target(file_path, overwrite) as path, self.conn.file_alerts_off():
                 doc.SaveAs(path)
             return f"Document saved as: {path} ({size_text(path)})"

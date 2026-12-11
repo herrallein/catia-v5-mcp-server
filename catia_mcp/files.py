@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+
+logger = logging.getLogger("catia_mcp")
 
 OVERWRITE_PROPERTY = {
     "type": "boolean",
@@ -20,8 +24,9 @@ def output_target(file_path: str, overwrite: bool = False) -> Iterator[str]:
     """Yield an absolute path that is safe to write; keep the old file until success.
 
     CATIA shows a blocking overwrite dialog for an existing target, so an
-    existing file is moved aside first (and restored when the write fails or
-    produces nothing).
+    existing file is moved aside to a unique backup name first. If the write
+    fails or produces nothing, whatever was written is removed and the old
+    file is put back.
     """
     path = os.path.abspath(os.path.expanduser(file_path))
     if os.path.isdir(path):
@@ -33,9 +38,8 @@ def output_target(file_path: str, overwrite: bool = False) -> Iterator[str]:
                 f"'{path}' already exists. Pass overwrite=true to replace it, or choose "
                 "another file name."
             )
-        backup = path + ".catia-mcp-old"
-        if os.path.exists(backup):
-            os.remove(backup)
+        # Unique name: an older backup may be the only copy of a user's file.
+        backup = f"{path}.catia-mcp-old-{os.getpid()}-{time.time_ns()}"
         os.replace(path, backup)
     folder = os.path.dirname(path)
     if folder:
@@ -48,13 +52,17 @@ def output_target(file_path: str, overwrite: bool = False) -> Iterator[str]:
                 "The format may not apply to this document type."
             )
     except BaseException:
-        if os.path.isfile(path) and os.path.getsize(path) == 0:
+        # Partial output never replaces the user's file.
+        if os.path.isfile(path):
             os.remove(path)
-        if backup is not None and os.path.exists(backup) and not os.path.exists(path):
+        if backup is not None:
             os.replace(backup, path)
         raise
-    if backup is not None and os.path.exists(backup):
-        os.remove(backup)
+    if backup is not None:
+        try:
+            os.remove(backup)
+        except OSError:
+            logger.warning("Could not remove backup %s after a successful write", backup)
 
 
 def size_text(path: str) -> str:

@@ -118,8 +118,10 @@ class CATIAConnection:
             _ = self.app.Caption
             return True
         except Exception:
+            # Can be transient (CATIA busy): drop only the application handle.
+            # Sketch and geoset handles stay; they are cleared on disconnect
+            # or when a new CATIA is launched.
             self.app = None
-            self._notify_reset()
             return False
 
     @contextmanager
@@ -164,7 +166,6 @@ class CATIAConnection:
         # Phase 1: Try to attach to a running CATIA instance
         try:
             self.app = win32com.client.GetActiveObject(self.CATIA_PROGID)
-            self._notify_reset()
             version = self._get_version()
             logger.info("Connected to running CATIA V5 instance (%s)", version)
             return f"Connected to running CATIA V5 instance ({version})"

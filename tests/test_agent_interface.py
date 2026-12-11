@@ -1,7 +1,6 @@
 """What the agent sees: schemas, annotations, instructions, error codes, time limits."""
 
 import asyncio
-import os
 import struct
 import threading
 import zlib
@@ -120,7 +119,7 @@ class com_error(Exception):  # noqa: N801 -- same class name as pywintypes.com_e
         (AttributeError("'NoneType' object has no attribute 'Name'"), "INTERNAL_ERROR", "server bug"),
         (AttributeError("<unknown>.AddNewRib"), "UNSUPPORTED_CAPABILITY", "catia_diagnose"),
         (ValueError("Unknown plane 'ab'"), "INVALID_ARGUMENT", "Unknown plane"),
-        (KeyError("Body.9 not found"), "INVALID_ARGUMENT", "Body.9 not found"),
+        (KeyError("Body.9"), "OPERATION_FAILED", "Body.9"),
         (RuntimeError("No active document"), "OPERATION_FAILED", "No active document"),
     ],
 )
@@ -260,6 +259,42 @@ def test_read_only_server_refuses_to_launch(monkeypatch):
     assert "launch" not in calls
 
 
+def test_partial_write_never_replaces_the_users_file(tmp_path):
+    target = tmp_path / "a.stp"
+    target.write_bytes(b"USER")
+    stale = tmp_path / "a.stp.catia-mcp-old"
+    stale.write_bytes(b"OLDER BACKUP")
+    with pytest.raises(RuntimeError, match="interrupted"):
+        with output_target(str(target), overwrite=True) as path:
+            with open(path, "wb") as handle:
+                handle.write(b"PARTIAL")
+            raise RuntimeError("interrupted")
+    assert target.read_bytes() == b"USER"
+    assert stale.read_bytes() == b"OLDER BACKUP"  # an older backup is never deleted
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["a.stp", "a.stp.catia-mcp-old"]
+
+
+def test_save_as_needs_an_extension(tmp_path):
+    doc = SimpleNamespace(Name="Part1.CATPart", Path="")
+    tools = DocumentTools(doc_connection(doc, Alerts()))
+    with pytest.raises(ValueError, match="no extension"):
+        tools.execute("catia_save_document", {"file_path": str(tmp_path / "part")})
+
+
+def test_transient_com_failure_keeps_the_open_sketch(monkeypatch):
+    fake_com(monkeypatch, running=True)
+    server = CATIAMCPServer()
+    try:
+        sketch = object()
+        server.sketcher_tools._active_sketch = sketch
+        server.connection.app = SimpleNamespace()  # Caption missing: looks dead once
+        assert server.connection.is_connected is False
+        server.connection.ensure_connected()
+        assert server.sketcher_tools._active_sketch is sketch
+    finally:
+        asyncio.run(server.close())
+
+
 def test_reconnect_forgets_cached_sketch_and_geoset(monkeypatch):
     fake_com(monkeypatch, running=True)
     server = CATIAMCPServer()
@@ -320,7 +355,7 @@ def test_overwrite_restores_old_file_when_catia_fails(tmp_path):
         tools.execute("catia_save_document", {"file_path": str(target), "overwrite": True})
     assert target.read_bytes() == b"user data"
     assert app.seen == [False] and app.DisplayFileAlerts is True
-    assert not os.path.exists(str(target) + ".catia-mcp-old")
+    assert [p.name for p in tmp_path.iterdir()] == ["keep.CATPart"]
 
 
 def test_export_fails_when_no_file_is_written(tmp_path):

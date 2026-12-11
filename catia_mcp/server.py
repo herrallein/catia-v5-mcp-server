@@ -35,8 +35,8 @@ from catia_mcp.tools.document import DocumentTools
 from catia_mcp.tools.drawing import DraftingTools
 from catia_mcp.tools.export import ExportTools
 from catia_mcp.tools.gsd import GSDTools
-from catia_mcp.tools.knowledge import KnowledgeTools
 from catia_mcp.tools.kinematics import KinematicsTools
+from catia_mcp.tools.knowledge import KnowledgeTools
 from catia_mcp.tools.measurement import MeasurementTools
 from catia_mcp.tools.part_design import PartDesignTools
 from catia_mcp.tools.sketcher import SketcherTools
@@ -248,8 +248,8 @@ class CATIAMCPServer:
             return self._status_result()
         ticket = _Ticket(name)
         loop = asyncio.get_running_loop()
-        self._inflight += 1
         future = loop.run_in_executor(self._executor, self._run_ticket, ticket, arguments)
+        self._inflight += 1
 
         def finished(completed: Any) -> None:
             self._inflight -= 1

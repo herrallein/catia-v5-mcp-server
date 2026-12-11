@@ -282,7 +282,8 @@ async def run(out: Path, only: list[str]) -> dict[str, Any]:
                     await getattr(suite, f"scenario_{name}")()
                     outcome: dict[str, Any] = {"ok": True}
                 except Exception as error:  # report every scenario
-                    while isinstance(error, BaseExceptionGroup) and len(error.exceptions) == 1:
+                    # Unwrap anyio task-group wrappers (BaseExceptionGroup is 3.11+).
+                    while len(getattr(error, "exceptions", ())) == 1:
                         error = error.exceptions[0]
                     outcome = {"ok": False, "error": f"{type(error).__name__}: {error}"}
                 finally:
