@@ -149,7 +149,7 @@ def test_boolean_ops_dispatch_and_set_target_in_work(tool_name, expected_kind):
         tool_name,
         {"body_name": "Body.2", "target_body": "PartBody"},
     )
-    assert expected_kind in out
+    assert expected_kind in out["message"]
     assert sf.calls == [(expected_kind, main_body, body2)]
     assert part.InWorkObject is main_body
 

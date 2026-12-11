@@ -14,7 +14,7 @@ The first open-source MCP server for CATIA V5. Drive parametric CAD modeling, me
 
 ## What it does
 
-This MCP server exposes **118 tools** that let an AI agent:
+This MCP server exposes **121 tools** that let an AI agent:
 
 - **Create and manage documents** — new Part, Product (assembly), open, save, close
 - **2D Sketching** — lines, rectangles, circles, arcs, splines, points, constraints
@@ -67,7 +67,16 @@ This MCP server exposes **118 tools** that let an AI agent:
   material); a part loaded only as an assembly component cannot be made
   the active document (`NewWindow` reopens the root product); after the
   tools' per-feature updates the part reports a pending full update, which
-  `catia_check_part` does not count as an error.
+  `catia_check_part` does not count as an error; since Faz 3 the feature
+  tools run that full update themselves (milliseconds), so the mark is
+  gone after a successful feature.
+  Faz 3, live-checked on R20: sketches on a planar face (`Face.N`) or a GSD
+  plane by name; `Sketches.Add` puts a sketch after the in-work object, so
+  the tools make the body in-work first (otherwise a sketch made after a
+  GSD element landed in the geometrical set); rib and slot
+  (`AddNewRib`/`AddNewSlot`, volumes equal to pi r^2 L); sketch constraint
+  status 0 = satisfied, 1 = in conflict; `CreateLine` adds no corner
+  constraints, so rectangles get four coincidences.
 - **V5R21 (2011)**: connection, diagnostics, parameters, views, screenshots
   and saving confirmed through the server, with no cache issue (issue #18).
   On this release, sketch point coordinates cannot be read through late
@@ -317,8 +326,9 @@ open-document list is unchanged. Scenarios: `agent_interface`, `box`,
 pattern, a fillet CATIA cannot compute), `assembly` (new part components,
 moves read back), `kinematics` (revolute joint, idempotent per pair,
 driven) and `inspection` (tree, health check, closed sketch, face/edge
-filters, angle, view capture as an image, document switching); pick some
-with `--only`.
+filters, angle, view capture as an image, document switching) and
+`workflow` (result block, tied rectangle, face and GSD-plane sketches, rib,
+slot, session undo); pick some with `--only`.
 
 ## Usage Examples
 
@@ -420,7 +430,7 @@ CATIA V5 Application
 | `catia_sketch_constraint` | Add dimensional/geometric constraint |
 | `catia_sketch_get_geometry` | List sketch geometry elements |
 
-### Part Design Tools (27)
+### Part Design Tools (30)
 | Tool | Description |
 |------|-------------|
 | `catia_pad` | Pad (extrusion) |
@@ -440,6 +450,9 @@ CATIA V5 Application
 | `catia_split_solid` | Split the active solid body with a plane or surface |
 | `catia_list_features` | List features in body |
 | `catia_delete_feature` | Delete a feature by name |
+| `catia_rib` | Sweep a closed profile along a center curve (adds material) |
+| `catia_slot` | Sweep a closed profile along a center curve (removes material) |
+| `catia_undo_last` | Remove this session's own newest creations (features, sketches, bodies, GSD elements); never the user's: refuses when that would also take a user input or follows a user feature |
 | `catia_list_edges` | List edges of the final solid as indexed Edge.N names |
 | `catia_list_faces` | List faces of the final solid as indexed Face.N names |
 | `catia_create_body` | Create a new Part Design Body and make it active |

@@ -58,6 +58,7 @@ DESTRUCTIVE_TOOLS = frozenset(
         "catia_export",
         "catia_screenshot",
         "catia_delete_feature",
+        "catia_undo_last",
         "catia_delete_relation",
         "catia_boolean_add",
         "catia_boolean_remove",
@@ -93,9 +94,11 @@ Rules:
 - Every tool works on the ACTIVE CATIA document (the window in front). Start with \
 catia_get_tree (names, types, active body) and catia_list_documents; switch with \
 catia_activate_document. The user must not switch CATIA windows while a tool runs.
-- Part workflow: catia_new_part -> catia_create_sketch(plane) -> catia_sketch_* -> \
-catia_close_sketch -> catia_pad / catia_pocket / catia_shaft -> catia_fillet / catia_chamfer \
-(edge_name=Edge.N) -> verify.
+- Part workflow: catia_new_part -> catia_create_sketch(plane: xy/yz/zx, a plane name or a \
+planar Face.N) -> catia_sketch_* (they return geometry_index) -> catia_close_sketch -> \
+catia_pad / catia_pocket / catia_shaft / catia_rib / catia_slot -> catia_fillet / \
+catia_chamfer (edge_name=Edge.N) -> verify. Feature tools answer with JSON: data.created, \
+data.volume_mm3 before/after, warnings.
 - Verify every change instead of trusting the success text: catia_check_part (features in \
 error), catia_capture_view (returns a picture you can look at), catia_get_inertia (volume, \
 mass), catia_get_bounding_box, catia_get_element_info. A closed sketch is read with \
@@ -105,7 +108,8 @@ detail or a filter (e.g. normal="+z", curve="circle") they also give area, norma
 radius. They are renumbered after every geometry change: list again before reusing a name.
 - Units: lengths in mm, angles in degrees, mass in kg, density in kg/m3. Output keys name \
 their unit (volume_mm3, mass_kg).
-- There is no undo. catia_delete_feature removes a feature by name. Never save, close or \
+- catia_undo_last removes this session's own last creations (never the user's); \
+catia_delete_feature removes a feature by name. Never save, close or \
 overwrite the user's files unless asked; save/export refuse to overwrite an existing file \
 unless overwrite=true.
 - Failures return JSON with ok=false, code and message; read the message, it says what to \

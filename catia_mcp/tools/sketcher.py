@@ -30,6 +30,20 @@ class SketcherTools:
         register = getattr(connection, "add_reset_listener", None)
         if register is not None:
             register(self._forget_handles)
+        on_delete = getattr(connection, "add_delete_listener", None)
+        if on_delete is not None:
+            on_delete(self._forget_deleted)
+
+    def _forget_deleted(self, names: set[str]) -> None:
+        """catia_undo_last deleted objects: drop handles to a deleted sketch."""
+        try:
+            if self._active_sketch is not None and str(self._active_sketch.Name) in names:
+                self._forget_handles()
+        except Exception:
+            self._forget_handles()
+        last = getattr(self.conn, "last_closed_sketch", None)
+        if last and last[1] in names:
+            self.conn.last_closed_sketch = None
 
     def _forget_handles(self) -> None:
         """COM handles from an old CATIA session are dead after a reconnect."""
@@ -41,17 +55,21 @@ class SketcherTools:
             {
                 "name": "catia_create_sketch",
                 "description": (
-                    "Create a new 2D sketch on a reference plane (xy, yz, or zx). "
-                    "The sketch is opened for editing. You must close it with catia_close_sketch "
-                    "before creating 3D features."
+                    "Create a new 2D sketch and open it for editing: on an origin plane "
+                    "(xy, yz, zx), a GSD plane by name ('Plane.1') or a planar face of the "
+                    "solid ('Face.3' from catia_list_faces, e.g. normal='z' for the top) to "
+                    "sketch on the part itself. Close it with catia_close_sketch before "
+                    "creating 3D features. Sketch coordinates: on yz, H = Y and V = Z."
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "plane": {
                             "type": "string",
-                            "description": "Reference plane: 'xy' (front), 'yz' (right), 'zx' (top)",
-                            "enum": ["xy", "yz", "zx"],
+                            "description": (
+                                "'xy', 'yz', 'zx', a plane name ('Plane.1') or a planar "
+                                "face 'Face.N' (default 'xy')"
+                            ),
                             "default": "xy",
                         },
                     },
@@ -315,17 +333,32 @@ class SketcherTools:
         part = self.conn.get_active_part()
         body = self.conn.get_active_part_body()
 
-        # Get the reference plane
+        # Get the reference plane: origin plane, GSD plane or planar face
+        # (both field-checked on V5R20: a boss padded from a top-face sketch
+        # added exactly pi*r^2*h).
         origin = part.OriginElements
         plane_key = plane.lower()
-        if plane_key not in PLANE_MAP:
-            raise ValueError(f"Unknown plane '{plane}'. Use 'xy', 'yz', or 'zx'.")
+        if plane_key in PLANE_MAP:
+            ref = part.CreateReferenceFromObject(getattr(origin, PLANE_MAP[plane_key]))
+        else:
+            from catia_mcp.tools.measurement import MeasurementTools
 
-        plane_attr = PLANE_MAP[plane_key]
-        ref_plane = getattr(origin, plane_attr)
-        ref = part.CreateReferenceFromObject(ref_plane)
+            try:
+                ref = MeasurementTools(self.conn)._resolve_reference(part, plane)
+            except Exception as error:
+                raise ValueError(
+                    f"Unknown plane '{plane}': use 'xy', 'yz', 'zx', a plane name from "
+                    f"catia_get_tree or a planar face 'Face.N' ({error})."
+                ) from error
 
-        # Create the sketch on the plane
+        # Sketches.Add inserts the sketch where the in-work object is: after
+        # any GSD tool that is a geometrical set, where the sketch got its
+        # own 'Sketch.1' and was mistaken for the body's Sketch.1 by name
+        # (field-checked on V5R20). Put it in the body.
+        try:
+            part.InWorkObject = body
+        except Exception:
+            pass
         sketches = body.Sketches
         sketch = sketches.Add(ref)
 
@@ -355,10 +388,11 @@ class SketcherTools:
                 )
             self._active_sketch = sketch
         self._active_factory = factory
+        self.conn.record_created(part, sketch, "sketch")
 
-        plane_names = {"xy": "XY", "yz": "YZ", "zx": "ZX"}
+        plane_names = {"xy": "XY plane", "yz": "YZ plane", "zx": "ZX plane", "xz": "ZX plane"}
         return (
-            f"Sketch '{sketch.Name}' created on the {plane_names.get(plane_key, plane)} plane "
+            f"Sketch '{sketch.Name}' created on {plane_names.get(plane_key, repr(plane))} "
             "and open for geometry."
         )
 
@@ -406,7 +440,15 @@ class SketcherTools:
         try:
             sketch.CloseEdition()
             owner = getattr(self, "_sketch_part", None) or self.conn.get_active_part()
-            owner.UpdateObject(sketch)
+            try:
+                owner.UpdateObject(sketch)
+            except Exception as error:
+                raise RuntimeError(
+                    f"Sketch '{name}' is closed but CATIA cannot solve it ({error})."
+                    + self._conflicts(sketch)
+                    + " Remove the sketch with catia_undo_last (if this session made it) or "
+                    "catia_delete_feature and draw it again with consistent constraints."
+                ) from error
             self._remember_closed(owner, sketch, name)
         finally:
             # Clear cached state even when the close fails, so a broken
@@ -419,25 +461,88 @@ class SketcherTools:
             "(pad, pocket, user pattern on its points, etc.)."
         )
 
+    def _conflicts(self, sketch: Any) -> str:
+        """Sentence naming constraints CATIA reports as not satisfied."""
+        names = []
+        try:
+            csts = sketch.Constraints
+            for i in range(1, csts.Count + 1):
+                cst = csts.Item(i)
+                try:
+                    if int(cst.Status) != 0:
+                        names.append(str(cst.Name))
+                except Exception:
+                    pass
+        except Exception:
+            return ""
+        return f" Constraints not satisfied: {', '.join(names)}." if names else ""
+
+    def _index_of(self, element: Any) -> int | None:
+        """geometry_index of an element just created (its GeometricElements position)."""
+        try:
+            name = str(element.Name)
+            geom = self._active_sketch.GeometricElements
+            for i in range(geom.Count, 0, -1):
+                if str(geom.Item(i).Name) == name:
+                    return i
+        except Exception:
+            pass
+        return None
+
+    def _label(self, element: Any) -> str:
+        index = self._index_of(element)
+        try:
+            name = str(element.Name)
+        except Exception:
+            name = "element"
+        return f"'{name}'" + (f" (geometry_index {index})" if index is not None else "")
+
     def _draw_line(self, x1: float, y1: float, x2: float, y2: float) -> str:
         self._ensure_sketch_open()
         factory = self._active_factory
-        factory.CreateLine(x1, y1, x2, y2)
-        return f"Line created from ({x1}, {y1}) to ({x2}, {y2}) mm"
+        line = factory.CreateLine(x1, y1, x2, y2)
+        return f"Line {self._label(line)} created from ({x1}, {y1}) to ({x2}, {y2}) mm"
 
     def _draw_rectangle(self, x1: float, y1: float, x2: float, y2: float) -> str:
         self._ensure_sketch_open()
         factory = self._active_factory
 
-        # Create 4 lines forming a closed rectangle
-        factory.CreateLine(x1, y1, x2, y1)  # bottom
-        factory.CreateLine(x2, y1, x2, y2)  # right
-        factory.CreateLine(x2, y2, x1, y2)  # top
-        factory.CreateLine(x1, y2, x1, y1)  # left
-
+        # Four lines; CreateLine gives each its own end points and no
+        # constraints (field-checked on V5R20), so the corners are tied with
+        # coincidence constraints: the profile stays closed when edited.
+        lines = [
+            factory.CreateLine(x1, y1, x2, y1),  # bottom
+            factory.CreateLine(x2, y1, x2, y2),  # right
+            factory.CreateLine(x2, y2, x1, y2),  # top
+            factory.CreateLine(x1, y2, x1, y1),  # left
+        ]
+        tied = 0
+        tie_error = ""
+        try:
+            part = getattr(self, "_sketch_part", None) or self.conn.get_active_part()
+            constraints = self._active_sketch.Constraints
+            for i, line in enumerate(lines):
+                following = lines[(i + 1) % 4]
+                constraints.AddBiEltCst(
+                    self._CST_ON,
+                    part.CreateReferenceFromObject(line.EndPoint),
+                    part.CreateReferenceFromObject(following.StartPoint),
+                )
+                tied += 1
+        except Exception as error:
+            tie_error = str(error)
+        labels = ", ".join(self._label(line) for line in lines)
+        if tied == 4:
+            corners = " Corners tied by 4 coincidence constraints."
+        else:
+            corners = (
+                f" Only {tied} of 4 corners got a coincidence constraint ({tie_error}); the "
+                "profile is closed but its corners can come apart when edited."
+            )
         return (
             f"Rectangle created from ({x1}, {y1}) to ({x2}, {y2}) mm "
-            f"[{abs(x2-x1):.1f} x {abs(y2-y1):.1f} mm]"
+            f"[{abs(x2-x1):.1f} x {abs(y2-y1):.1f} mm]: bottom, right, top, left = "
+            f"{labels}.{corners}"
         )
 
     def _draw_centered_rectangle(
@@ -449,8 +554,8 @@ class SketcherTools:
     def _draw_circle(self, cx: float, cy: float, radius: float) -> str:
         self._ensure_sketch_open()
         factory = self._active_factory
-        factory.CreateClosedCircle(cx, cy, radius)
-        return f"Circle created at ({cx}, {cy}) with radius {radius} mm"
+        circle = factory.CreateClosedCircle(cx, cy, radius)
+        return f"Circle {self._label(circle)} created at ({cx}, {cy}) with radius {radius} mm"
 
     def _draw_arc(
         self, cx: float, cy: float, radius: float,
@@ -468,9 +573,9 @@ class SketcherTools:
         # normalize sweeps that wrap past 0 degrees.
         while end_rad <= start_rad:
             end_rad += 2 * math.pi
-        factory.CreateCircle(cx, cy, radius, start_rad, end_rad)
+        arc = factory.CreateCircle(cx, cy, radius, start_rad, end_rad)
         return (
-            f"Arc created at ({cx}, {cy}), radius={radius} mm, "
+            f"Arc {self._label(arc)} created at ({cx}, {cy}), radius={radius} mm, "
             f"from {start_angle}° to {end_angle}°"
         )
 
@@ -498,7 +603,7 @@ class SketcherTools:
             closing = " (closed with a straight line from the last point to the first)"
 
         pts_str = ", ".join(f"({p[0]}, {p[1]})" for p in points)
-        return f"Spline '{spline.Name}' created through {len(points)} points: {pts_str}{closing}"
+        return f"Spline {self._label(spline)} created through {len(points)} points: {pts_str}{closing}"
 
     def _draw_point(self, x: float, y: float) -> str:
         self._ensure_sketch_open()
@@ -510,7 +615,7 @@ class SketcherTools:
             point.Construction = False
         except Exception:
             pass
-        return f"Point created at ({x}, {y}) mm"
+        return f"Point {self._label(point)} created at ({x}, {y}) mm"
 
     # CatConstraintType values from the R20 automation reference
     # (MecModInterfaces, enum CatConstraintType): Reference=0, Distance=1,
@@ -754,8 +859,11 @@ class SketcherTools:
             except Exception:
                 pass
             try:
-                # Raw CatConstraintStatus: its meaning on R20 is not field-checked.
-                row["status_code"] = int(cst.Status)
+                # Field-checked on V5R20: 0 when satisfied, 1 for each of two
+                # conflicting lengths on one line.
+                status = int(cst.Status)
+                row["status"] = "ok" if status == 0 else "not satisfied"
+                row["status_code"] = status
             except Exception:
                 pass
             try:

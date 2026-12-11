@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import Any
 
 from catia_mcp.agent_meta import CATIANotRunningError
@@ -85,6 +86,27 @@ def body_has_no_solid(body: Any) -> bool:
         return False
 
 
+@dataclass(frozen=True)
+class Created:
+    """One object this server created (see CATIAConnection.record_created)."""
+
+    document: str
+    name: str
+    kind: str
+    obj: Any = field(compare=False, repr=False)
+    consumes: tuple[str, ...] = ()
+
+
+def same_com_object(a: Any, b: Any) -> bool:
+    """True when two handles are the same CATIA object (COM identity)."""
+    if a is b:
+        return True
+    try:
+        return bool(a == b)
+    except Exception:
+        return False
+
+
 def resolve_in_work_body(part: Any) -> Any | None:
     """Return the Part Design Body owning ``part.InWorkObject``, or None."""
     try:
@@ -135,12 +157,30 @@ class CATIAConnection:
         self.last_closed_sketch: tuple[str, str, int] | None = None
         # Document full name -> name of the body chosen last in it.
         self._active_bodies: dict[str, str] = {}
+        # What this server created, oldest first: catia_undo_last removes
+        # from the end. The COM object is kept so that undo deletes exactly
+        # that object, never a user object that happens to share its name.
+        self.session_created: list[Created] = []
+        # Called with the names of objects catia_undo_last deleted.
+        self._delete_listeners: list[Callable[[set[str]], None]] = []
 
     def add_reset_listener(self, listener: Callable[[], None]) -> None:
         """Call *listener* whenever cached COM handles become invalid."""
         self._reset_listeners.append(listener)
 
+    def add_delete_listener(self, listener: Callable[[set[str]], None]) -> None:
+        self._delete_listeners.append(listener)
+
+    def notify_deleted(self, names: set[str]) -> None:
+        for listener in self._delete_listeners:
+            try:
+                listener(names)
+            except Exception:
+                logger.exception("Delete listener failed")
+
     def _notify_reset(self) -> None:
+        # Objects of an old CATIA session cannot be undone safely.
+        self.session_created = []
         for listener in self._reset_listeners:
             try:
                 listener()
@@ -381,6 +421,39 @@ class CATIAConnection:
             self._active_bodies[self._document_key(part)] = str(body.Name)
         except Exception:
             pass
+
+    def record_created(
+        self, part: Any, obj: Any, kind: str, consumes: tuple[str, ...] | list[str] = ()
+    ) -> None:
+        """Remember a feature, sketch, body or GSD element this server created.
+
+        *consumes* names inputs CATIA deletes together with it (the profile
+        sketch of a pad, the body of a Boolean).
+        """
+        try:
+            self.session_created.append(
+                Created(self._document_key(part), str(obj.Name), kind, obj, tuple(consumes))
+            )
+        except Exception:
+            pass
+
+    def created_in(self, part: Any) -> list[Created]:
+        """This server's creations in the document of *part*, oldest first."""
+        key = self._document_key(part)
+        return [entry for entry in self.session_created if entry.document == key]
+
+    def forget_created(self, part: Any, name: str) -> None:
+        key = self._document_key(part)
+        self.session_created = [
+            entry for entry in self.session_created
+            if not (entry.document == key and entry.name == name)
+        ]
+
+    def forget_document(self, full_name: str) -> None:
+        """A closed document: its name may come back for a different document."""
+        self.session_created = [
+            entry for entry in self.session_created if entry.document != full_name
+        ]
 
     def get_origin_elements(self) -> dict[str, Any]:
         """Get the origin planes (XY, YZ, ZX) from the active Part."""

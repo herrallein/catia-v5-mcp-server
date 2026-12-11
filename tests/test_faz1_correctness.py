@@ -60,6 +60,7 @@ def _conn(**kw):
     base = dict(
         ensure_connected=lambda: None,
         refresh_display=lambda **_: None,
+        record_created=lambda *a: None,
         hso=Sel(),
         app=None,
     )
