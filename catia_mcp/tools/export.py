@@ -204,15 +204,18 @@ class ExportTools:
         viewer = self.conn.active_window.ActiveViewer
         viewpoint = viewer.Viewpoint3D
 
-        # Standard view direction vectors and up vectors
+        # CATIA's own convention: Z is up. Front looks along +Y, top looks
+        # down -Z. Every up vector is perpendicular to its sight (the
+        # isometric one is Z made perpendicular to (-1,-1,-1); V5R20 keeps
+        # these exactly, field-checked).
         views = {
-            "front":     {"sight": (0, 0, -1), "up": (0, 1, 0)},
-            "back":      {"sight": (0, 0, 1),  "up": (0, 1, 0)},
-            "top":       {"sight": (0, -1, 0), "up": (0, 0, -1)},
-            "bottom":    {"sight": (0, 1, 0),  "up": (0, 0, 1)},
-            "left":      {"sight": (1, 0, 0),  "up": (0, 1, 0)},
-            "right":     {"sight": (-1, 0, 0), "up": (0, 1, 0)},
-            "isometric": {"sight": (-1, -1, -1), "up": (0, 1, 0)},
+            "front":     {"sight": (0, 1, 0),    "up": (0, 0, 1)},
+            "back":      {"sight": (0, -1, 0),   "up": (0, 0, 1)},
+            "top":       {"sight": (0, 0, -1),   "up": (0, 1, 0)},
+            "bottom":    {"sight": (0, 0, 1),    "up": (0, -1, 0)},
+            "left":      {"sight": (1, 0, 0),    "up": (0, 0, 1)},
+            "right":     {"sight": (-1, 0, 0),   "up": (0, 0, 1)},
+            "isometric": {"sight": (-1, -1, -1), "up": (-1, -1, 2)},
         }
 
         if view not in views:
@@ -229,7 +232,9 @@ class ExportTools:
         # Fit all in view
         viewer.Reframe()
 
-        return f"View set to: {view}"
+        return (
+            f"View set to {view} (sight {list(sight)}, up {list(up)}; Z up) and fitted."
+        )
 
     def _fit_all(self) -> str:
         self.conn.ensure_connected()

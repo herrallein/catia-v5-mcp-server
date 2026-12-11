@@ -149,6 +149,10 @@ class CATIANotRunningError(RuntimeError):
     """No CATIA instance is running and launching was not requested."""
 
 
+class FeatureUpdateError(RuntimeError):
+    """CATIA could not compute a feature the tool has just created."""
+
+
 _BUILTIN_ATTRIBUTE_ERROR = re.compile(
     r"^'(NoneType|str|int|float|bool|dict|list|tuple|set|bytes)' object has no attribute"
 )
@@ -188,6 +192,8 @@ def classify_error(error: BaseException, tool: str) -> tuple[str, str]:
     """Map an exception raised by a tool to (code, agent-facing message)."""
     if isinstance(error, CATIANotRunningError):
         return "CATIA_NOT_RUNNING", str(error)
+    if isinstance(error, FeatureUpdateError):
+        return "UPDATE_FAILED", str(error)
     if isinstance(error, FileNotFoundError):
         return "FILE_NOT_FOUND", str(error)
     if isinstance(error, FileExistsError):

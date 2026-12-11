@@ -125,6 +125,11 @@ class KinematicsTools:
     """Tools for DMU Kinematics (mechanisms, joints, commands) in CATIA V5."""
 
     def __init__(self, connection: CATIAConnection) -> None:
+        # (product document, joint type, sorted component pair) -> joint name,
+        # for joints this server made: CATIA's Joint object does not expose
+        # the components it connects (V5R20: only limits and current values),
+        # and a renamed joint does not keep the name given.
+        self._made_joints: dict[tuple[str, str, tuple[str, str]], str] = {}
         self.conn = connection
 
     # ── Tool definitions ──────────────────────────────────────────────
@@ -142,8 +147,10 @@ class KinematicsTools:
                     "(e.g. a line named 'Line.1' in geoset 'KinGeo'); "
                     "sketch-embedded elements are rejected by CATIA. The line "
                     "must be normal to the chosen origin plane in each part. "
-                    "Idempotent: if a Revolute joint already exists in the "
-                    "assembly, its state is reported and nothing is duplicated."
+                    "Idempotent within a server session: asking again for the same "
+                    "component pair reports the joint made earlier instead of a "
+                    "duplicate. Joints made in CATIA by hand are listed, not matched "
+                    "(CATIA does not expose which components a joint connects)."
                 ),
                 "inputSchema": _joint_input_schema(
                     line_desc=(
@@ -174,9 +181,9 @@ class KinematicsTools:
                     "each part (e.g. a line named 'Line.1' in geoset 'KinGeo'); "
                     "sketch-embedded elements are rejected by CATIA. The line "
                     "must lie in (or be parallel to) the chosen origin plane in "
-                    "each part. Idempotent: if a Prismatic joint already exists "
-                    "in the assembly, its state is reported and nothing is "
-                    "duplicated."
+                    "each part. Idempotent within a server session for the same "
+                    "component pair; joints made in CATIA by hand are listed, not "
+                    "matched."
                 ),
                 "inputSchema": _joint_input_schema(
                     line_desc=(
@@ -319,10 +326,9 @@ class KinematicsTools:
                 continue
         return out
 
-    def _find_existing_joint(
-        self, root: Any, joint_type: str
-    ) -> tuple[Any | None, Any | None]:
-        """Return (mechanism, joint) for the first existing joint of joint_type."""
+    def _joints_of_type(self, root: Any, joint_type: str) -> list[tuple[Any, Any]]:
+        """(mechanism, joint) for every existing joint of joint_type."""
+        found = []
         for mech in self._iter_mechanisms(root):
             try:
                 joints = mech.Joints
@@ -336,8 +342,15 @@ class KinematicsTools:
                 except Exception:
                     continue
                 if jtype == joint_type:
-                    return mech, joint
-        return None, None
+                    found.append((mech, joint))
+        return found
+
+    @staticmethod
+    def _document_key(root: Any) -> str:
+        try:
+            return str(root.Parent.FullName)
+        except Exception:
+            return ""
 
     def _safe_attr(self, obj: Any, attr: str, default: Any = None) -> Any:
         try:
@@ -382,7 +395,14 @@ class KinematicsTools:
                 f"plane_element must be one of {VALID_PLANES}, got '{plane_el}'"
             )
 
-        existing_mech, existing_joint = self._find_existing_joint(root, joint_type)
+        pair_key = (self._document_key(root), joint_type, tuple(sorted((in_a, in_b))))
+        same_type = self._joints_of_type(root, joint_type)
+        known = self._made_joints.get(pair_key)
+        existing_mech = existing_joint = None
+        for mech_j, joint_j in same_type:
+            if known and self._safe_attr(joint_j, "Name") == known:
+                existing_mech, existing_joint = mech_j, joint_j
+                break
         if existing_joint is not None:
             return json.dumps(
                 {
@@ -395,19 +415,21 @@ class KinematicsTools:
                     },
                     "components": {"a": in_a, "b": in_b},
                     "message": (
-                        f"A {label} joint already exists in this assembly; "
-                        "nothing was created."
+                        f"A {label} joint between these components was made earlier "
+                        "in this session; nothing was created."
                     ),
                 },
                 indent=2,
                 ensure_ascii=False,
             )
 
-        # Design mode keeps kinematics solving reliable.
+        # Work mode 0 before building joints: the field run on V5R20 created
+        # and drove a revolute joint after this call.
         try:
             root.ApplyWorkMode(0)
         except Exception:
             pass
+        other_joints = [str(self._safe_attr(j, "Name")) for _, j in same_type]
 
         mechs = self._iter_mechanisms(root)
         if mechs:
@@ -454,6 +476,10 @@ class KinematicsTools:
                 joint_name = mech.Joints.Item(mech.Joints.Count).Name
             except Exception:
                 joint_name = None
+        # Recorded before the command step, which can still fail: a retry
+        # must find this joint instead of making a second one.
+        if joint_name:
+            self._made_joints[pair_key] = str(joint_name)
 
         command_info: dict[str, Any] | None = None
         cmd_val = args.get(cmd_arg)
@@ -482,6 +508,7 @@ class KinematicsTools:
             {
                 "success": True,
                 "already_existed": False,
+                "other_joints_of_this_type": other_joints,
                 "mechanism_created": mech_created,
                 "mechanism": self._mech_summary(mech),
                 "joint": {"name": joint_name, "type": joint_type},

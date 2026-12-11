@@ -86,14 +86,23 @@ class Suite:
         data = await self.call("catia_list_documents")
         return [doc["name"] for doc in data] if isinstance(data, list) else []
 
-    async def new_part(self) -> str:
+    async def new_part(self, name: str | None = None) -> str:
+        return await self.new_document("catia_new_part", name)
+
+    async def new_document(self, tool: str, name: str | None = None) -> str:
         before = set(await self.documents())
-        await self.call("catia_new_part")
+        await self.call(tool, {"name": name} if name else {})
         added = sorted(set(await self.documents()) - before)
         if len(added) != 1:
-            raise SuiteFailure(f"new part not identified: {added}")
+            raise SuiteFailure(f"new document not identified: {added}")
         self.created.append(added[0])
+        if name and not added[0].startswith(name + "."):
+            raise SuiteFailure(f"document named {added[0]!r}, asked for {name!r}")
         return added[0]
+
+    async def features(self) -> list[dict[str, Any]]:
+        data = await self.call("catia_list_features")
+        return data if isinstance(data, list) else []
 
     async def close_created(self) -> None:
         while self.created:
@@ -254,7 +263,114 @@ class Suite:
             raise SuiteFailure("screenshot is not a PNG")
 
 
-SCENARIOS = ["agent_interface", "box", "export"]
+    async def scenario_features(self) -> None:
+        """Naming, symmetric pad, feature types, circular pattern with a geoset,
+        and a fillet CATIA cannot compute (removed, UPDATE_FAILED)."""
+        await self.new_part("MCP_Feat")
+        await self.call("catia_create_sketch", {"plane": "xy"})
+        await self.call("catia_sketch_rectangle", {"x1": 0, "y1": 0, "x2": 10, "y2": 10})
+        await self.close_sketch()
+        await self.call("catia_pad", {"height": 5, "symmetric": True})
+        close(await self.volume(), 1000.0, "symmetric pad: 5 mm on each side")
+
+        await self.call("catia_create_sketch", {"plane": "xy"})
+        await self.call("catia_sketch_rectangle", {"x1": 30, "y1": -2, "x2": 34, "y2": 2})
+        await self.close_sketch()
+        await self.call("catia_pad", {"height": 5})
+        close(await self.volume(), 1080.0, "boss volume")
+        types = {f["name"]: f["type"] for f in await self.features()}
+        if types.get("Pad.2") != "Pad":
+            raise SuiteFailure(f"feature types not read: {types}")
+
+        # A geometrical set no longer blocks a pattern around an origin axis.
+        await self.call("catia_gsd_point", {"x": 0, "y": 0, "z": 100})
+        await self.call("catia_circ_pattern", {"count": 4, "feature_name": "Pad.2"})
+        close(await self.volume(), 1000.0 + 4 * 80.0, "4 bosses after the pattern")
+        types = {f["name"]: f["type"] for f in await self.features()}
+        if "CircPattern" not in types.values():
+            raise SuiteFailure(f"pattern not in the tree: {types}")
+
+        before = len(await self.features())
+        failed = await self.call("catia_fillet", {"radius": 50, "edge_name": "Edge.1"}, ok=False)
+        if failed.get("code") != "UPDATE_FAILED":
+            raise SuiteFailure(f"impossible fillet not reported as UPDATE_FAILED: {failed}")
+        if len(await self.features()) != before:
+            raise SuiteFailure("the failed fillet stayed in the tree")
+        close(await self.volume(), 1320.0, "volume unchanged after the failed fillet")
+        await self.call("catia_set_view", {"view": "isometric"})
+
+    async def scenario_assembly(self) -> None:
+        """New product and part components, relative moves read back."""
+        await self.new_document("catia_new_product", "MCP_Asm")
+        await self.call("catia_add_new_part", {"name": "MCP_A"})
+        if "MCP_A.CATPart" not in await self.documents():
+            raise SuiteFailure("add_new_part did not create a CATPart document")
+        comps = await self.call("catia_list_components")
+        if [c["name"] for c in comps] != ["MCP_A.1"]:
+            raise SuiteFailure(f"unexpected components {comps}")
+        await self.call("catia_move_component", {"component_name": "MCP_A.1", "tx": 10, "ty": 20, "tz": 30})
+        await self.call("catia_move_component", {"component_name": "MCP_A.1", "rz": 90})
+        position = (await self.call("catia_list_components"))[0]["position"]
+        for axis, value in zip("xyz", (-20, 10, 30)):
+            close(position["origin"][axis], value, f"origin {axis} after the moves")
+        for got, want in zip(position["x_axis"], (0, 1, 0)):
+            close(got, want, "x axis after +90 deg about Z")
+        missing = await self.call(
+            "catia_add_component", {"file_path": str(self.out / "nope.CATPart")}, ok=False
+        )
+        if missing.get("code") != "FILE_NOT_FOUND":
+            raise SuiteFailure(f"missing file not reported: {missing}")
+
+    async def scenario_kinematics(self) -> None:
+        """Revolute joint between two new parts, idempotent per pair, driven."""
+        await self.new_document("catia_new_product", "MCP_Kin")
+        for name in ("MCP_KA", "MCP_KB"):
+            await self.call("catia_add_new_part", {"name": name})
+        # Fixture: a Z line in geoset KinGeo of each part. The tools cannot
+        # edit a component part yet (no document activation), so this goes
+        # straight through COM on the two new, unsaved parts.
+        import pythoncom
+        import win32com.client
+
+        pythoncom.CoInitialize()
+        app = win32com.client.GetActiveObject("CATIA.Application")
+        for name in ("MCP_KA", "MCP_KB"):
+            part = app.Documents.Item(f"{name}.CATPart").Part
+            geoset = part.HybridBodies.Add()
+            geoset.Name = "KinGeo"
+            factory = part.HybridShapeFactory
+            a = factory.AddNewPointCoord(0, 0, 0)
+            b = factory.AddNewPointCoord(0, 0, 50)
+            geoset.AppendHybridShape(a)
+            geoset.AppendHybridShape(b)
+            line = factory.AddNewLinePtPt(
+                part.CreateReferenceFromObject(a), part.CreateReferenceFromObject(b)
+            )
+            geoset.AppendHybridShape(line)
+            part.Update()
+        app.Documents.Item("MCP_Kin.CATProduct").Activate()
+
+        args = {
+            "component_a": "MCP_KA.1", "component_b": "MCP_KB.1",
+            "line_element": "KinGeo/Line.1", "command_angle_deg": 30,
+        }
+        first = await self.call("catia_kin_create_revolute_joint", args)
+        if first.get("already_existed") or first["command"]["current_value_deg"] != 30:
+            raise SuiteFailure(f"joint not made or not driven: {first}")
+        again = await self.call(
+            "catia_kin_create_revolute_joint",
+            {"component_a": "MCP_KB.1", "component_b": "MCP_KA.1", "line_element": "KinGeo/Line.1"},
+        )
+        if not again.get("already_existed"):
+            raise SuiteFailure(f"same pair made a second joint: {again}")
+        driven = await self.call("catia_kin_drive_mechanism", {"angle_deg": 45})
+        close(float(driven["current_value_deg"]), 45, "driven angle")
+        refused = await self.call("catia_kin_get_mechanism_info")
+        if not refused:
+            raise SuiteFailure("mechanism info empty")
+
+
+SCENARIOS = ["agent_interface", "box", "export", "features", "assembly", "kinematics"]
 
 
 async def run(out: Path, only: list[str]) -> dict[str, Any]:

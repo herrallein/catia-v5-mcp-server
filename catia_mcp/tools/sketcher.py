@@ -172,7 +172,11 @@ class SketcherTools:
                         },
                         "closed": {
                             "type": "boolean",
-                            "description": "Whether to close the spline (default: false)",
+                            "description": (
+                                "Close the profile with a straight line from the last point "
+                                "back to the first (CATIA V5R20 has no closed-spline call). "
+                                "Default false."
+                            ),
                             "default": False,
                         },
                     },
@@ -329,17 +333,47 @@ class SketcherTools:
                 sketch.CloseEdition()
             except Exception:
                 pass
+            self._delete_quietly(sketch)  # do not leave the empty first try in the tree
+            self._active_sketch = None  # that handle is dead now
             sketch = sketches.Add(ref)
             factory = sketch.OpenEdition()
             if factory is None:
                 raise RuntimeError(
-                    "Failed to open sketch edition: OpenEdition returned None twice."
+                    f"Failed to open sketch edition: OpenEdition returned None twice "
+                    f"('{sketch.Name}' stays empty in the tree; delete it with "
+                    "catia_delete_feature)."
                 )
             self._active_sketch = sketch
         self._active_factory = factory
 
-        plane_names = {"xy": "XY (front)", "yz": "YZ (right)", "zx": "ZX (top)"}
-        return f"Sketch created on {plane_names.get(plane_key, plane)} plane. Ready for geometry."
+        plane_names = {"xy": "XY", "yz": "YZ", "zx": "ZX"}
+        return (
+            f"Sketch '{sketch.Name}' created on the {plane_names.get(plane_key, plane)} plane "
+            "and open for geometry."
+        )
+
+    def _remember_closed(self, part: Any, sketch: Any, name: str) -> None:
+        """Let pad/pocket/... without sketch_name use this sketch.
+
+        Stored as (document name, sketch name, sketch count of its body):
+        names survive a reconnect, and a later sketch made in CATIA by hand
+        raises the count, so the feature tools fall back to the newest one.
+        """
+        try:
+            count = int(sketch.Parent.Count)
+            self.conn.last_closed_sketch = (str(part.Parent.Name), name, count)
+        except Exception:
+            self.conn.last_closed_sketch = None
+
+    def _delete_quietly(self, obj: Any) -> None:
+        try:
+            selection = self.conn.hso
+            selection.Clear()
+            selection.Add(obj)
+            selection.Delete()
+            selection.Clear()
+        except Exception:
+            pass
 
     def _close_sketch(self) -> str:
         if self._active_sketch is None:
@@ -363,6 +397,7 @@ class SketcherTools:
             sketch.CloseEdition()
             owner = getattr(self, "_sketch_part", None) or self.conn.get_active_part()
             owner.UpdateObject(sketch)
+            self._remember_closed(owner, sketch, name)
         finally:
             # Clear cached state even when the close fails, so a broken
             # handle cannot poison subsequent calls.
@@ -377,7 +412,7 @@ class SketcherTools:
     def _draw_line(self, x1: float, y1: float, x2: float, y2: float) -> str:
         self._ensure_sketch_open()
         factory = self._active_factory
-        line = factory.CreateLine(x1, y1, x2, y2)
+        factory.CreateLine(x1, y1, x2, y2)
         return f"Line created from ({x1}, {y1}) to ({x2}, {y2}) mm"
 
     def _draw_rectangle(self, x1: float, y1: float, x2: float, y2: float) -> str:
@@ -443,14 +478,17 @@ class SketcherTools:
 
         spline = factory.CreateSpline(spline_pts)
 
-        if closed and len(points) >= 3:
-            # Close the spline by adding a line from last to first point
+        closing = ""
+        if closed:
+            if len(points) < 3:
+                raise ValueError("A closed spline profile needs at least 3 points.")
+            # Factory2D has no CreateClosedSpline on V5R20 (field-checked):
+            # close the profile with a straight segment.
             factory.CreateLine(points[-1][0], points[-1][1], points[0][0], points[0][1])
+            closing = " (closed with a straight line from the last point to the first)"
 
         pts_str = ", ".join(f"({p[0]}, {p[1]})" for p in points)
-        return f"Spline created through {len(points)} points: {pts_str}" + (
-            " (closed)" if closed else ""
-        )
+        return f"Spline '{spline.Name}' created through {len(points)} points: {pts_str}{closing}"
 
     def _draw_point(self, x: float, y: float) -> str:
         self._ensure_sketch_open()

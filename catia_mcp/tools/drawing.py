@@ -20,8 +20,9 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from catia_mcp.connection import CATIAConnection
+from catia_mcp.connection import CATIAConnection, resolve_in_work_body
 from catia_mcp.tools.measurement import read_measurable_array
+from catia_mcp.tools.topology import topology_references
 
 # DefineFrontView takes the two sheet-plane axis vectors expressed in the
 # 3D part's coordinate system.
@@ -463,7 +464,6 @@ class DraftingTools:
 
     def _add_view(self, args: dict[str, Any]) -> str:
         self.conn.ensure_connected()
-        app = self.conn.app
         part_doc = self._find_part_document(args.get("part_name"))
         drawing = self._find_active_drawing()
 
@@ -644,26 +644,21 @@ class DraftingTools:
             raise ValueError(f"'face' must look like 'Face.3' (from catia_list_faces), got '{face_name}'.")
         idx = int(m.group(1))
         part = part_doc.Part
-        body = part.Bodies.Item(body_name) if body_name else part.MainBody
+        if body_name:
+            body = part.Bodies.Item(body_name)
+        else:
+            body = resolve_in_work_body(part) or part.MainBody
         if body.Shapes.Count == 0:
             raise RuntimeError("The body has no solid shape to take a face from.")
-        last_shape = body.Shapes.Item(body.Shapes.Count)
-        sel = part_doc.Selection
-        try:
-            sel.Clear()
-            sel.Add(last_shape)
-            sel.Search("Topology.Face,sel")
-            if idx < 1 or idx > sel.Count:
-                raise RuntimeError(
-                    f"{face_name} is out of range: the final shape exposes "
-                    f"{sel.Count} face(s)."
-                )
-            ref = sel.Item(idx).Reference
-        finally:
-            try:
-                sel.Clear()
-            except Exception:
-                pass
+        # Same enumeration as catia_list_faces (the whole body's solid faces),
+        # so Face.N means the same face in both tools.
+        refs = topology_references(part_doc.Selection, body, "Face", solid_only=True)
+        if idx < 1 or idx > len(refs):
+            raise RuntimeError(
+                f"{face_name} is out of range: body '{body.Name}' exposes "
+                f"{len(refs)} face(s)."
+            )
+        ref = refs[idx - 1]
         spa = part_doc.GetWorkbench("SPAWorkbench")
         measurable = spa.GetMeasurable(ref)
         try:

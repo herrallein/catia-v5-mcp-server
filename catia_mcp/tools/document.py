@@ -175,39 +175,46 @@ class DocumentTools:
             case _:
                 raise ValueError(f"Unknown document tool: {tool_name}")
 
+    def _name_new_document(self, doc: Any, name: str | None) -> str:
+        """Give a new document its part number; return a note when not applied.
+
+        The part number is what CATIA shows in the tree and what names the
+        document (Part1 -> NAME.CATPart); the Part/Product Name property does
+        not stick (field-checked on V5R20). Read back to report the truth.
+        """
+        if not name:
+            return ""
+        try:
+            doc.Product.PartNumber = name
+        except Exception as e:
+            return f" Requested name '{name}' was rejected by CATIA ({e})."
+        try:
+            applied = str(doc.Product.PartNumber)
+        except Exception:
+            applied = None
+        if applied != name:
+            return f" Requested name '{name}' was not applied; CATIA kept '{applied}'."
+        return ""
+
     def _new_part(self, name: str | None = None) -> str:
         self.conn.ensure_connected()
-        docs = self.conn.documents
-        doc = docs.Add("Part")
-        rename_note = ""
-        if name:
-            try:
-                doc.Part.Name = name
-            except Exception as e:
-                rename_note = f" (rename to '{name}' not supported by this CATIA version: {e})"
-        part_name = doc.Part.Name
+        doc = self.conn.documents.Add("Part")
+        note = self._name_new_document(doc, name)
         self.conn.refresh_display()
-        return f"Created new Part document: '{part_name}'{rename_note}"
+        return (
+            f"Created new Part document '{doc.Name}' (part number "
+            f"'{doc.Product.PartNumber}'). It is the active document.{note}"
+        )
 
     def _new_product(self, name: str | None = None) -> str:
         self.conn.ensure_connected()
-        docs = self.conn.documents
-        doc = docs.Add("Product")
-        rename_note = ""
-        if name:
-            try:
-                doc.Product.Name = name
-            except Exception as e:
-                rename_note = f" (rename to '{name}' not supported by this CATIA version: {e})"
-            else:
-                if doc.Product.Name != name:
-                    rename_note = (
-                        f" (requested name '{name}' was not applied by CATIA; "
-                        f"kept '{doc.Product.Name}')"
-                    )
-        product_name = doc.Product.Name
+        doc = self.conn.documents.Add("Product")
+        note = self._name_new_document(doc, name)
         self.conn.refresh_display()
-        return f"Created new Product (assembly) document: '{product_name}'{rename_note}"
+        return (
+            f"Created new Product (assembly) document '{doc.Name}' (part number "
+            f"'{doc.Product.PartNumber}'). It is the active document.{note}"
+        )
 
     def _open_document(self, file_path: str) -> str:
         if not os.path.isfile(file_path):
@@ -289,71 +296,54 @@ class DocumentTools:
 
     def _get_active_document_info(self) -> str:
         doc = self.conn.active_document
-        info: dict[str, Any] = {
-            "name": doc.Name,
-            "path": doc.FullName if hasattr(doc, "FullName") else "unsaved",
-        }
+        name = str(doc.Name)
+        info: dict[str, Any] = {"name": name, "path": self._path_or_unsaved(doc)}
+        kind = name.rsplit(".", 1)[-1].lower() if "." in name else ""
 
-        # Try Part document
-        try:
+        if kind == "catpart":
             part = doc.Part
             info["type"] = "CATPart"
             info["part_name"] = part.Name
-
-            # List bodies
+            info["part_number"] = doc.Product.PartNumber
             bodies = part.Bodies
-            body_list = []
-            for i in range(1, bodies.Count + 1):
-                body = bodies.Item(i)
-                shapes = []
-                for j in range(1, body.Shapes.Count + 1):
-                    shapes.append(body.Shapes.Item(j).Name)
-                body_list.append({
+            info["bodies"] = [
+                {
                     "name": body.Name,
-                    "features": shapes,
-                })
-            info["bodies"] = body_list
-
-            # List geometrical sets (hybrid bodies)
+                    "features": [
+                        body.Shapes.Item(j).Name for j in range(1, body.Shapes.Count + 1)
+                    ],
+                }
+                for body in (bodies.Item(i) for i in range(1, bodies.Count + 1))
+            ]
             try:
-                hbs = part.HybridBodies
-                geo_sets = []
-                for i in range(1, hbs.Count + 1):
-                    geo_sets.append(hbs.Item(i).Name)
-                info["geometrical_sets"] = geo_sets
+                info["in_work_object"] = str(part.InWorkObject.Name)
             except Exception:
                 pass
-
-            # Parameters count
-            try:
-                info["parameters_count"] = part.Parameters.Count
-            except Exception:
-                pass
-
-            return json.dumps(info, indent=2, ensure_ascii=False)
-        except Exception:
-            pass
-
-        # Try Product document
-        try:
+            hbs = part.HybridBodies
+            info["geometrical_sets"] = [hbs.Item(i).Name for i in range(1, hbs.Count + 1)]
+            info["parameters_count"] = part.Parameters.Count
+        elif kind == "catproduct":
             product = doc.Product
             info["type"] = "CATProduct"
             info["product_name"] = product.Name
             info["part_number"] = product.PartNumber
-
-            # List sub-products
             prods = product.Products
-            children = []
-            for i in range(1, prods.Count + 1):
-                child = prods.Item(i)
-                children.append({
-                    "name": child.Name,
-                    "part_number": child.PartNumber,
-                })
-            info["components"] = children
-            return json.dumps(info, indent=2, ensure_ascii=False)
-        except Exception:
-            pass
-
-        info["type"] = "Unknown"
+            info["components"] = [
+                {"name": child.Name, "part_number": child.PartNumber}
+                for child in (prods.Item(i) for i in range(1, prods.Count + 1))
+            ]
+        elif kind == "catdrawing":
+            info["type"] = "CATDrawing"
+            sheets = doc.Sheets
+            info["sheets"] = [sheets.Item(i).Name for i in range(1, sheets.Count + 1)]
+        else:
+            info["type"] = kind.upper() or "Unknown"
         return json.dumps(info, indent=2, ensure_ascii=False)
+
+    @staticmethod
+    def _path_or_unsaved(doc: Any) -> str:
+        try:
+            path = str(doc.Path)
+        except Exception:
+            path = ""
+        return str(doc.FullName) if path else "unsaved"

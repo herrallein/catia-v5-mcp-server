@@ -25,6 +25,26 @@ except ImportError:
     HAS_COM = False
 
 
+_VBS_TYPENAME = (
+    "Function catia_mcp_typename(o)\n    catia_mcp_typename = TypeName(o)\nEnd Function\n"
+)
+
+
+def com_type_name(app: Any, obj: Any) -> str:
+    """CATIA's own type name of a COM object (Pad, Sketch, Body, Product...).
+
+    Late-bound objects do not expose a Type property, but VBScript TypeName
+    run through SystemService.Evaluate reports the automation class
+    (field-checked on V5R20).
+    """
+    if app is None:
+        return "unknown"
+    try:
+        return str(app.SystemService.Evaluate(_VBS_TYPENAME, 0, "catia_mcp_typename", [obj]))
+    except Exception:
+        return "unknown"
+
+
 def _is_part_body(obj: Any) -> bool:
     """Return True if *obj* looks like a CATIA Part Design Body."""
     try:
@@ -48,6 +68,21 @@ def _collection_contains_name(collection: Any, name: str) -> bool:
         except Exception:
             continue
     return False
+
+
+def body_has_no_solid(body: Any) -> bool:
+    """True when a body holds no solid feature yet.
+
+    Such a body must never be measured: on V5R20 a measurement of an empty
+    body fails, and every later measurement of that body in the session
+    fails too, even after features are added (field-checked: Volume failed
+    before and after a pad, while the same steps without the early
+    measurement read 1000 mm3).
+    """
+    try:
+        return int(body.Shapes.Count) == 0
+    except Exception:
+        return False
 
 
 def resolve_in_work_body(part: Any) -> Any | None:
@@ -96,6 +131,10 @@ class CATIAConnection:
         # the read-only server turns it off completely.
         self.allow_launch = True
         self._reset_listeners: list[Callable[[], None]] = []
+        # (document, sketch name, sketch count) of the sketch closed last.
+        self.last_closed_sketch: tuple[str, str, int] | None = None
+        # Document full name -> name of the body chosen last in it.
+        self._active_bodies: dict[str, str] = {}
 
     def add_reset_listener(self, listener: Callable[[], None]) -> None:
         """Call *listener* whenever cached COM handles become invalid."""
@@ -255,10 +294,18 @@ class CATIAConnection:
         self.ensure_connected()
         return self.active_document.Selection
 
-    def refresh_display(self) -> None:
-        """Refresh the CATIA 3D view."""
+    def refresh_display(self, reframe: bool = False) -> None:
+        """Redraw the CATIA 3D view; fit everything only when asked.
+
+        Reframing after every call would throw away the camera the user (or
+        catia_set_view) chose, so it is kept for the first solid of a part.
+        """
         try:
-            self.active_window.ActiveViewer.Reframe()
+            viewer = self.active_window.ActiveViewer
+            if reframe:
+                viewer.Reframe()
+            else:
+                viewer.Update()
         except Exception:
             pass
 
@@ -279,6 +326,17 @@ class CATIAConnection:
         """Get the Product object from the active ProductDocument."""
         doc = self.active_document
         try:
+            name = str(doc.Name)
+        except Exception:
+            name = ""
+        if name.lower().endswith((".catpart", ".catdrawing")):
+            # A CATPart also has a Product, but it is not an assembly: adding
+            # components or joints to it is never what the caller meant.
+            raise RuntimeError(
+                f"Active document '{name}' is not a Product (assembly) document. "
+                "Activate or create a CATProduct first."
+            )
+        try:
             return doc.Product
         except Exception:
             raise RuntimeError(
@@ -296,7 +354,33 @@ class CATIAConnection:
         """
         part = self.get_active_part()
         body = resolve_in_work_body(part)
-        return body if body is not None else part.MainBody
+        if body is not None:
+            self.remember_active_body(part, body)
+            return body
+        # The in-work object moved to a geometrical set (any GSD tool does
+        # that): keep working in the body chosen last for this document
+        # instead of silently switching to the main body.
+        remembered = self._active_bodies.get(self._document_key(part))
+        if remembered:
+            try:
+                return part.Bodies.Item(remembered)
+            except Exception:
+                pass
+        return part.MainBody
+
+    @staticmethod
+    def _document_key(part: Any) -> str:
+        try:
+            return str(part.Parent.FullName)
+        except Exception:
+            return ""
+
+    def remember_active_body(self, part: Any, body: Any) -> None:
+        """Record the body solid features of this document should go into."""
+        try:
+            self._active_bodies[self._document_key(part)] = str(body.Name)
+        except Exception:
+            pass
 
     def get_origin_elements(self) -> dict[str, Any]:
         """Get the origin planes (XY, YZ, ZX) from the active Part."""

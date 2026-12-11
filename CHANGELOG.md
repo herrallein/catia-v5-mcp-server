@@ -28,6 +28,48 @@ All notable changes to this project are documented here.
   240-degree R10 arc 41.8879 mm).
 
 ### Fixed
+- **Features CATIA cannot compute no longer report success** (pad, shaft,
+  groove, hole, fillet, chamfer, mirror, shell, draft, thickness, split,
+  Boolean): the broken feature is removed (Booleans stay, since deleting
+  one also deletes the body it consumed) and the call fails with
+  `UPDATE_FAILED`. Every one now states the solid volume before and after,
+  and `FEATURE_NO_EFFECT` when it did not change.
+- **Features used a stale sketch**: without `sketch_name`, pad, pocket,
+  shaft, groove and hole now take the sketch `catia_close_sketch` closed
+  last (unless a newer one was drawn by hand), not `Sketches.Item(Count)`,
+  which is not the newest after deletions. `catia_create_sketch` reports
+  the sketch name and no longer leaves an empty first try behind.
+- **Assembly**: `catia_move_component` wrote a zero rotation matrix and
+  collapsed the component; it now applies a relative `Move.Apply` (CATIA's
+  column-major layout, live-checked). `catia_list_components` read every
+  position as 0; positions and axes are read through VBScript.
+  `catia_add_new_part` made a sub-product instead of a CATPart.
+  `catia_add_component` checks the file and that a component was added.
+  Assembly and kinematics tools refuse a CATPart as the active document.
+- **`catia_new_part` / `catia_new_product` could not name the document**:
+  the part number is set and read back.
+- **Feature and constraint types** were always "unknown"; they come from
+  CATIA's type name now.
+- **The active body was lost** whenever a geometrical-set tool moved the
+  in-work object: the body chosen last in each document is remembered.
+- **Drawing `Face.N`** meant a different face than in `catia_list_faces`.
+- **`catia_circ_pattern`** refused every part with a geometrical set; an
+  axis through the origin now uses the origin plane (live-checked with a
+  geometrical set present). Off-origin axes keep the old route and limit.
+- **Kinematics joints** were reported as "already existing" when any joint
+  of that type existed; idempotence is now per component pair made in the
+  session, and other joints of the type are listed.
+- **`catia_set_parameter`** left the part broken when CATIA could not
+  rebuild: the old value is restored and the call fails.
+- **`catia_get_active_document_info`** hid errors and called a Part a
+  Product; **`catia_delete_feature`**, `catia_list_faces` and
+  `catia_list_edges` reported failures as successes.
+- **Views**: `catia_set_view` used a Y-up convention and a skewed isometric
+  up vector; CATIA's Z-up views are used. The view is no longer refitted
+  after every call, only for a part's first solid.
+- **Descriptions**: symmetric pads and pockets extend the length on each
+  side (2 x total, live-checked); a "closed" spline is closed with a line
+  (V5R20 has no closed-spline call).
 - **`catia_open_document` on a missing file** is refused before CATIA is
   called: on V5R20 `Documents.Open` on one stalled the COM worker past the
   client timeout. Existing files open exactly as before.
