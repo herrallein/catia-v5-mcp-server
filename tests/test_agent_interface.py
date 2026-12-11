@@ -42,7 +42,7 @@ def listed_tools(read_only=False):
 
 def test_every_schema_is_closed_documented_and_api_compatible():
     tools = listed_tools()
-    assert len(tools) == 118
+    assert len(tools) == 121
     for tool in tools:
         schema = tool.inputSchema
         Draft202012Validator.check_schema(schema)

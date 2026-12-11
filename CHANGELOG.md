@@ -37,10 +37,26 @@ All notable changes to this project are documented here.
   `limit`; the answer is now an object with `total` and the list.
 - `catia_get_parameters`: type, display text and `limit`;
   `catia_get_inertia`: `material_density_kg_m3`.
+- **Write workflow (Faz 3)**: `catia_rib`, `catia_slot`, `catia_undo_last`
+  (removes this session's own creations, newest first; never the user's:
+  it deletes only the recorded COM object, and refuses when CATIA would
+  also take an input the session did not create, such as the sketch a pad
+  consumed or the body of a Boolean, or when a feature made outside the
+  session follows it; the record is cleared on reconnect and when a
+  document is closed).
+  Feature tools answer with a result block (`data.created`, `type`, `body`,
+  `volume_mm3` before/after, `warnings`). `catia_create_sketch` accepts a
+  GSD plane name or a planar `Face.N`; sketch drawing tools return the
+  `geometry_index`; rectangles get corner coincidences; closing a sketch
+  CATIA cannot solve names the conflicting constraints; feature tools run a
+  full update after the feature so the part is not left flagged.
 - New error class for field-checked automation limits
   (`UNSUPPORTED_CAPABILITY` with a specific message).
 
 ### Fixed
+- A sketch created after a GSD tool went into the geometrical set (CATIA
+  inserts after the in-work object) and could be mistaken by name for the
+  body's sketch of the same name; it now always goes into the body.
 - **Features CATIA cannot compute no longer report success** (pad, shaft,
   groove, hole, fillet, chamfer, mirror, shell, draft, thickness, split,
   Boolean): the broken feature is removed (Booleans stay, since deleting

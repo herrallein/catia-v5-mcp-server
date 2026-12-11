@@ -441,8 +441,65 @@ class Suite:
         await self.call("catia_activate_document", {"name": "MCP_Insp2.CATPart"})
 
 
+    async def scenario_workflow(self) -> None:
+        """Faz 3: result block, tied rectangle, face and GSD-plane sketches,
+        rib, slot, session undo, no pending update after a feature."""
+        await self.new_part("MCP_Flow")
+        await self.call("catia_create_sketch", {"plane": "xy"})
+        rect = str(await self.call("catia_sketch_rectangle", {"x1": 0, "y1": 0, "x2": 40, "y2": 20}))
+        if "geometry_index 4" not in rect or "Corners tied" not in rect:
+            raise SuiteFailure(f"rectangle indices or corner constraints missing: {rect}")
+        sketch = await self.close_sketch()
+        geo = await self.call("catia_sketch_get_geometry", {"sketch_name": sketch})
+        kinds = [c["type"] for c in geo["constraints"]]
+        if kinds.count("coincidence") != 4 or any(c.get("status") != "ok" for c in geo["constraints"]):
+            raise SuiteFailure(f"rectangle constraints wrong: {geo['constraints']}")
+        pad = await self.call("catia_pad", {"height": 10, "sketch_name": sketch})
+        data = pad.get("data", {}) if isinstance(pad, dict) else {}
+        if data.get("created") != "Pad.1" or data.get("type") != "Pad":
+            raise SuiteFailure(f"result block missing: {pad}")
+        close(data["volume_mm3"]["after"], 8000, "pad volume in the result block")
+        if (await self.call("catia_get_tree"))["up_to_date"] is not True:
+            raise SuiteFailure("part still flagged for update after a successful pad")
+
+        faces = (await self.call("catia_list_faces", {"normal": "z"}))["faces"]
+        top = next(f["name"] for f in faces if abs(f["center_mm"]["z"] - 10) < 1e-6)
+        await self.call("catia_create_sketch", {"plane": top})
+        await self.call("catia_sketch_circle", {"cx": 20, "cy": 10, "radius": 3})
+        boss_sketch = await self.close_sketch()
+        await self.call("catia_pad", {"height": 5, "sketch_name": boss_sketch})
+        close(await self.volume(), 8000 + math.pi * 9 * 5, "boss on the top face")
+        undone = str(await self.call("catia_undo_last"))
+        if not undone.startswith("Removed feature 'Pad.2'") or "Sketch.2" not in undone:
+            raise SuiteFailure(f"undo did not remove the boss: {undone}")
+        close(await self.volume(), 8000, "volume after undo")
+
+        await self.call("catia_create_sketch", {"plane": "yz"})
+        await self.call("catia_sketch_circle", {"cx": 30, "cy": 0, "radius": 2})
+        profile = await self.close_sketch()
+        await self.call("catia_create_sketch", {"plane": "xy"})
+        await self.call("catia_sketch_line", {"x1": 0, "y1": 30, "x2": -30, "y2": 30})
+        path = await self.close_sketch()
+        await self.call("catia_rib", {"profile_sketch": profile, "center_curve_sketch": path})
+        close(await self.volume(), 8000 + math.pi * 4 * 30, "rib volume")
+
+        await self.call("catia_gsd_plane_offset", {"base_plane": "xy", "offset": 5, "name": "MCP_Z5"})
+        await self.call("catia_create_sketch", {"plane": "yz"})
+        await self.call("catia_sketch_circle", {"cx": 10, "cy": 5, "radius": 1})
+        profile = await self.close_sketch()
+        await self.call("catia_create_sketch", {"plane": "MCP_Z5"})
+        await self.call("catia_sketch_line", {"x1": 0, "y1": 10, "x2": 30, "y2": 10})
+        path = await self.close_sketch()
+        await self.call("catia_slot", {"profile_sketch": profile, "center_curve_sketch": path})
+        close(await self.volume(), 8000 + math.pi * 4 * 30 - math.pi * 30, "slot volume")
+        health = await self.call("catia_check_part")
+        if not health["healthy"] or health["part_up_to_date"] is not True:
+            raise SuiteFailure(f"part not healthy after the workflow: {health}")
+
+
 SCENARIOS = [
     "agent_interface", "box", "export", "features", "assembly", "kinematics", "inspection",
+    "workflow",
 ]
 
 

@@ -716,6 +716,7 @@ class GSDTools:
             shape.Name = name
         part.InWorkObject = shape
         self._safe_update(shape)
+        self.conn.record_created(part, shape, "GSD element")
         self.conn.refresh_display()
         return f"{message} Element: '{shape.Name}' in geometrical set '{geoset.Name}'"
 
@@ -1057,6 +1058,7 @@ class GSDTools:
         # AddNewThickSurface(surface, isymmetric, top offset, bottom offset)
         thick = part.ShapeFactory.AddNewThickSurface(surface_ref, 0, thickness1, thickness2)
         self._safe_update(thick)
+        self.conn.record_created(part, thick, "feature")
         self.conn.refresh_display()
         return (
             f"ThickSurface solid created from '{args['surface']}' "
@@ -1072,5 +1074,6 @@ class GSDTools:
         part.InWorkObject = body
         close = part.ShapeFactory.AddNewCloseSurface(surface_ref)
         self._safe_update(close)
+        self.conn.record_created(part, close, "feature")
         self.conn.refresh_display()
         return f"CloseSurface solid created from '{args['surface']}'. Feature: '{close.Name}'"

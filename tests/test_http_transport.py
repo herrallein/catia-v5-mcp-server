@@ -97,7 +97,7 @@ def test_authenticated_client_lists_tools_and_gets_structured_errors(monkeypatch
         ):
             await session.initialize()
             tools = await session.list_tools()
-            assert len(tools.tools) == 118
+            assert len(tools.tools) == 121
             result = await session.call_tool("catia_list_documents", {})
             assert result.isError is True
             assert result.structuredContent["code"] == "OPERATION_FAILED"

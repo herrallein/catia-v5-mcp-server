@@ -262,10 +262,17 @@ class DocumentTools:
                 f"'{name}' has never been saved; save it first with catia_save_document "
                 "and file_path, or close with save=false to discard it."
             )
+        try:
+            key = str(doc.FullName)
+        except Exception:
+            key = None
         with self.conn.file_alerts_off():
             if save:
                 doc.Save()
             doc.Close()
+        forget = getattr(self.conn, "forget_document", None)
+        if key and forget is not None:
+            forget(key)  # an unsaved name like Part1.CATPart comes back later
         return f"Document '{name}' closed" + (" (saved)" if save else " (changes discarded)")
 
     def _list_documents(self) -> str:

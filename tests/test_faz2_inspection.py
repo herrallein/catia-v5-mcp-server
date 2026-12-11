@@ -430,7 +430,7 @@ def test_closed_sketch_is_read_by_name_with_coordinates():
     assert by_name["Line.1"]["start_mm"] == [0, 0] and by_name["Line.1"]["end_mm"] == [40, 0]
     assert by_name["Circle.1"]["center_mm"] == [20, 10] and by_name["Circle.1"]["radius_mm"] == 5
     assert by_name["Point.1"]["construction"] is True
-    assert data["constraints"] == [{"name": "Radius.1", "type": "radius", "status_code": 0, "value": 5}]
+    assert data["constraints"] == [{"name": "Radius.1", "type": "radius", "status": "ok", "status_code": 0, "value": 5}]
     assert data["open_for_editing"] is False
 
     with pytest.raises(ValueError, match="Sketch.1, Sketch.2"):

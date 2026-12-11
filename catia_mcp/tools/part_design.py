@@ -18,7 +18,9 @@ from catia_mcp.connection import (
     body_has_no_solid,
     com_type_name,
     resolve_in_work_body,
+    same_com_object,
 )
+from catia_mcp.results import operation_result
 from catia_mcp.tools.topology import topology_references
 
 _BOOLEAN_OPS: dict[str, tuple[str, str]] = {
@@ -111,9 +113,62 @@ class PartDesignTools:
 
     def __init__(self, connection: CATIAConnection) -> None:
         self.conn = connection
+        self._last_created: dict[str, Any] | None = None
 
     def get_tool_definitions(self) -> list[dict[str, Any]]:
         return [
+            {
+                "name": "catia_rib",
+                "description": (
+                    "Rib: sweep a closed profile sketch along a center curve sketch to ADD "
+                    "material (a tube, a handle). The profile must lie at the start of the "
+                    "curve, in a plane crossing it. Both sketches by name (catia_get_tree)."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "profile_sketch": {"type": "string", "description": "Closed profile sketch, e.g. 'Sketch.2'"},
+                        "center_curve_sketch": {"type": "string", "description": "Sketch holding the center curve, e.g. 'Sketch.3'"},
+                    },
+                    "required": ["profile_sketch", "center_curve_sketch"],
+                },
+            },
+            {
+                "name": "catia_slot",
+                "description": (
+                    "Slot: sweep a closed profile sketch along a center curve sketch to REMOVE "
+                    "material (a groove along a path). Same inputs as catia_rib."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "profile_sketch": {"type": "string", "description": "Closed profile sketch, e.g. 'Sketch.2'"},
+                        "center_curve_sketch": {"type": "string", "description": "Sketch holding the center curve, e.g. 'Sketch.3'"},
+                    },
+                    "required": ["profile_sketch", "center_curve_sketch"],
+                },
+            },
+            {
+                "name": "catia_undo_last",
+                "description": (
+                    "Undo this server's own last creations in the active part: deletes the "
+                    "newest features, sketches and GSD elements made through these tools in "
+                    "this session, newest first (CATIA has no undo through automation). It "
+                    "never touches anything the user made. A feature deleted this way also "
+                    "takes the profile sketch it consumed."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "count": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 20,
+                            "description": "How many creations to remove (default 1)",
+                        },
+                    },
+                },
+            },
             {
                 "name": "catia_pad",
                 "description": (
@@ -772,7 +827,25 @@ class PartDesignTools:
             },
         ]
 
-    def execute(self, tool_name: str, arguments: dict[str, Any]) -> str:
+    def execute(self, tool_name: str, arguments: dict[str, Any]) -> str | dict[str, Any]:
+        """Run a tool; a call that created a feature answers with the result block."""
+        self._last_created = None
+        text = self._dispatch(tool_name, arguments)
+        info = self._last_created
+        self._last_created = None
+        if info is None or not isinstance(text, str):
+            return text
+        return operation_result(
+            tool=tool_name,
+            ok=True,
+            code="OK",
+            message=text,
+            data=info,
+            modified=True,
+            warnings=info["warnings"],
+        )
+
+    def _dispatch(self, tool_name: str, arguments: dict[str, Any]) -> str:
         if tool_name in _BOOLEAN_OPS:
             method_name, op_label = _BOOLEAN_OPS[tool_name]
             return self._boolean_op(arguments, method_name, op_label)
@@ -809,6 +882,12 @@ class PartDesignTools:
                 return self._split_solid(arguments)
             case "catia_delete_feature":
                 return self._delete_feature(arguments)
+            case "catia_rib":
+                return self._sweep_feature(arguments, "AddNewRib", "rib")
+            case "catia_slot":
+                return self._sweep_feature(arguments, "AddNewSlot", "slot")
+            case "catia_undo_last":
+                return self._undo_last(int(arguments.get("count", 1)))
             case "catia_list_features":
                 return self._list_features()
             case "catia_list_faces":
@@ -989,6 +1068,7 @@ class PartDesignTools:
             # 'direction' is honored as-is and reported honestly below.
             pocket.DirectionOrientation = 0 if reverse else 1
             part.UpdateObject(pocket)
+            self._clear_pending_update(part)
             new_after = self._body_volume_mm3(part, body)
             if new_after is not None and new_after < before:
                 after = new_after
@@ -998,6 +1078,7 @@ class PartDesignTools:
                 # orientation so the tree reflects the original intent.
                 pocket.DirectionOrientation = 1 if reverse else 0
                 part.UpdateObject(pocket)
+                self._clear_pending_update(part)
                 after = self._body_volume_mm3(part, body)
 
         self.conn.refresh_display()
@@ -1015,10 +1096,20 @@ class PartDesignTools:
                     "the profile intersects the solid."
                 )
             flip_note = " (direction auto-flipped to reach material)" if flipped else ""
+            self._note_created(
+                part, pocket, body, before, after,
+                [rebuild_warning.strip()] if rebuild_warning else [],
+                consumes=[str(sketch.Name)],
+            )
             return (
                 f"Pocket '{pocket.Name}' created: {depth} mm deep{flip_note}. "
                 f"Removed {removed:.1f} mm3 ({before:.1f} -> {after:.1f}).{rebuild_warning}"
             )
+        self._note_created(
+            part, pocket, body, before, after,
+            [rebuild_warning.strip()] if rebuild_warning else [],
+            consumes=[str(sketch.Name)],
+        )
         return (
             f"Pocket created: {depth} mm deep. Feature: '{pocket.Name}' "
             f"(volume verification unavailable on this installation).{rebuild_warning}"
@@ -1085,11 +1176,202 @@ class PartDesignTools:
         )
         return f"Groove (revolution cut) created: {angle}°. Feature: '{groove.Name}'.{note}"
 
-    def _volume_note(self, part: Any, body: Any, before: float | None) -> str:
+    def _sweep_feature(self, args: dict[str, Any], method: str, label: str) -> str:
+        """Rib (adds) or slot (removes): profile swept along a center curve.
+
+        Field-checked on V5R20: AddNewRib/AddNewSlot(profile, center curve)
+        with the body as in-work object (a slot fails at creation while a
+        geometrical set is in work); volumes matched pi*r^2*L exactly.
+        """
+        self.conn.ensure_connected()
+        part = self.conn.get_active_part()
+        profile = self._get_last_sketch(args["profile_sketch"])
+        curve = self._get_last_sketch(args["center_curve_sketch"])
+        if str(profile.Name) == str(curve.Name):
+            raise ValueError("profile_sketch and center_curve_sketch must be two different sketches.")
+        body = _force_solid_inwork(part, profile) or self.conn.get_active_part_body()
+        before = self._body_volume_mm3(part, body)
+        feature = getattr(part.ShapeFactory, method)(profile, curve)
+        note = self._update_created(
+            part, feature, f"the {label}", body=body, before=before,
+            sketch_name=str(profile.Name), consumes=[str(profile.Name), str(curve.Name)],
+        )
+        after = (self._last_created or {}).get("volume_mm3", {}).get("after")
+        if label == "slot" and before is not None and after is not None and after >= before:
+            name = str(feature.Name)
+            cleanup = self._remove_created_feature(part, feature, body, str(profile.Name))
+            if self._find_named(part, name) is None:
+                self.conn.forget_created(part, name)
+                self._last_created = None
+            curve_left = self._find_named(part, str(curve.Name)) is not None
+            return (
+                f"FEATURE_NO_EFFECT: slot '{name}' removed no material. {cleanup} The center "
+                f"curve sketch '{curve.Name}' "
+                + ("is still there." if curve_left else "went with it.")
+                + " Check that the profile crosses the solid along the curve."
+            )
+        return (
+            f"{label.capitalize()} '{feature.Name}' created: profile '{profile.Name}' along "
+            f"'{curve.Name}'.{note}"
+        )
+
+    def _find_named(self, part: Any, name: str) -> Any:
+        """A body, feature, sketch or GSD element of the part by name, or None."""
+        for i in range(1, part.Bodies.Count + 1):
+            body = part.Bodies.Item(i)
+            if str(body.Name) == name:
+                return body
+            for collection in (body.Shapes, body.Sketches):
+                for j in range(1, collection.Count + 1):
+                    item = collection.Item(j)
+                    if str(item.Name) == name:
+                        return item
+
+        def in_sets(sets: Any, depth: int = 0) -> Any:
+            for i in range(1, sets.Count + 1):
+                geoset = sets.Item(i)
+                for attr in ("HybridShapes", "HybridSketches"):
+                    try:
+                        collection = getattr(geoset, attr)
+                    except Exception:
+                        continue
+                    for j in range(1, collection.Count + 1):
+                        item = collection.Item(j)
+                        if str(item.Name) == name:
+                            return item
+                if depth < 5:
+                    found = in_sets(geoset.HybridBodies, depth + 1)
+                    if found is not None:
+                        return found
+            return None
+
+        return in_sets(part.HybridBodies)
+
+    def _undo_last(self, count: int) -> str:
+        """Delete this session's newest creations, one by one, newest first.
+
+        Safety: only the very COM object recorded is deleted (never a user
+        object with the same name); an undo that would also take a user's
+        input (the sketch a pad consumed, the body of a Boolean) or that has
+        a user's feature built after it is refused.
+        """
+        self.conn.ensure_connected()
+        part = self.conn.get_active_part()
+        removed: list[str] = []
+        gone: list[str] = []
+        stop = ""
+        while len(removed) < count:
+            entries = self.conn.created_in(part)
+            if not entries:
+                break
+            entry = entries[-1]
+            target = self._find_named(part, entry.name)
+            if target is None or not same_com_object(target, entry.obj):
+                self.conn.forget_created(part, entry.name)
+                gone.append(entry.name)  # deleted already (with its feature, or by hand)
+                continue
+            blocker = self._undo_blocker(part, entry, target)
+            if blocker:
+                stop = f" Stopped at {entry.kind} '{entry.name}': {blocker}"
+                break
+            sel = self.conn.hso
+            try:
+                sel.Clear()
+                sel.Add(target)
+                sel.Delete()
+            except Exception as error:
+                stop = (
+                    f" Stopped at {entry.kind} '{entry.name}': CATIA refused to delete it "
+                    f"({_error_text(error)})."
+                )
+                break
+            finally:
+                try:
+                    sel.Clear()
+                except Exception:
+                    pass
+            self.conn.forget_created(part, entry.name)
+            removed.append(f"{entry.kind} '{entry.name}'")
+        names = {item.split("'")[1] for item in removed} | set(gone)
+        if names:
+            self.conn.notify_deleted(names)
+        update_error = None
+        if removed:
+            try:
+                part.Update()
+            except Exception as error:
+                update_error = error
+            self.conn.refresh_display()
+            # CATIA took consumed inputs (a pad's sketch) along: drop them.
+            for entry in self.conn.created_in(part):
+                found = self._find_named(part, entry.name)
+                if found is None or not same_com_object(found, entry.obj):
+                    self.conn.forget_created(part, entry.name)
+                    gone.append(entry.name)
+        left = len(self.conn.created_in(part))
+        parts = [f"Removed {', '.join(removed)}." if removed else "Nothing deleted."]
+        if gone:
+            parts.append(
+                f"Also gone (taken along by CATIA with the feature that consumed it, or "
+                f"deleted by hand): {', '.join(gone)}."
+            )
+        if stop:
+            parts.append(stop.strip())
+        parts.append(f"{left} earlier creation(s) of this session remain undoable.")
+        text = " ".join(parts)
+        if update_error is not None:
+            raise FeatureUpdateError(
+                f"{text} But the part no longer updates ({_error_text(update_error)}): "
+                "something else depended on it. Call catia_check_part."
+            ) from update_error
+        if not removed and not gone and not stop:
+            return "Nothing to undo: this session created nothing left in the active part."
+        return text
+
+    def _undo_blocker(self, part: Any, entry: Any, target: Any) -> str:
+        """Why deleting *target* would also hit the user's work, or ""."""
+        own = {item.name for item in self.conn.created_in(part)}
+        for name in entry.consumes:
+            if name not in own and self._find_named(part, name) is not None:
+                return (
+                    f"deleting it would also delete '{name}', which this session did not "
+                    "create. Delete it yourself with catia_delete_feature if that is intended."
+                )
+        if entry.kind == "body":
+            for j in range(1, target.Shapes.Count + 1):
+                shape = target.Shapes.Item(j)
+                if str(shape.Name) not in own:
+                    return f"it holds '{shape.Name}', made outside this session."
+            return ""
+        if entry.kind in ("feature", "sketch"):
+            for i in range(1, part.Bodies.Count + 1):
+                body = part.Bodies.Item(i)
+                shapes = [body.Shapes.Item(j) for j in range(1, body.Shapes.Count + 1)]
+                later = False
+                for shape in shapes:
+                    if same_com_object(shape, target):
+                        later = True
+                        continue
+                    uses_target = False
+                    try:
+                        uses_target = entry.kind == "sketch" and str(shape.Sketch.Name) == entry.name
+                    except Exception:
+                        pass
+                    if (later or uses_target) and str(shape.Name) not in own:
+                        return (
+                            f"'{shape.Name}', made outside this session, "
+                            + ("uses it." if uses_target else "comes after it in the tree.")
+                        )
+        return ""
+
+    def _volume_note(
+        self, part: Any, body: Any, before: float | None, *, after: float | None = None
+    ) -> str:
         """Sentence comparing the solid volume before and after a feature."""
         if body is None:
             return ""
-        after = self._body_volume_mm3(part, body)
+        if after is None:
+            after = self._body_volume_mm3(part, body)
         if after is None:
             return ""
         if before is None:
@@ -1112,6 +1394,7 @@ class PartDesignTools:
         before: float | None = None,
         removable: bool = True,
         sketch_name: str | None = None,
+        consumes: list[str] | None = None,
     ) -> str:
         """Rebuild a feature this call created; return the volume sentence.
 
@@ -1119,13 +1402,73 @@ class PartDesignTools:
         does not leave the part in error, and FeatureUpdateError explains
         what happened. Some releases reject UpdateObject on revolutions but
         rebuild them with Part.Update, so that is tried before giving up.
+        A kept feature is recorded for catia_undo_last with what CATIA
+        deletes along with it (by default its profile sketch).
         """
         warning = self._rebuild_created(
             part, feature, label, body=body, removable=removable, sketch_name=sketch_name
         )
         # The first solid of an empty body is usually off screen: fit it once.
         self.conn.refresh_display(reframe=before == 0.0)
-        return self._volume_note(part, body, before) + warning
+        after = self._body_volume_mm3(part, body) if body is not None else None
+        note = self._volume_note(part, body, before, after=after)
+        warnings = [warning.strip()] if warning else []
+        self._note_created(
+            part, feature, body, before, after, warnings,
+            consumes=consumes if consumes is not None else ([sketch_name] if sketch_name else []),
+        )
+        return note + warning
+
+    def _note_created(
+        self,
+        part: Any,
+        feature: Any,
+        body: Any,
+        before: float | None,
+        after: float | None,
+        warnings: list[str],
+        consumes: list[str] | None = None,
+    ) -> None:
+        """Record a kept feature for catia_undo_last and the result block."""
+        self.conn.record_created(part, feature, "feature", consumes or [])
+        no_effect = (
+            before is not None and after is not None
+            and abs(after - before) <= max(1e-6, 1e-9 * abs(before))
+        )
+        if no_effect:
+            warnings = ["FEATURE_NO_EFFECT: the solid volume did not change", *warnings]
+        self._last_created = {
+            "created": str(feature.Name),
+            "type": com_type_name(getattr(self.conn, "app", None), feature),
+            "body": str(getattr(body, "Name", "")) or None,
+            "update_ok": _is_up_to_date(part, feature) is not False,
+            "no_effect": no_effect,
+            "volume_mm3": {
+                "before": None if before is None else round(before, 3),
+                "after": None if after is None else round(after, 3),
+            },
+            "warnings": warnings,
+            "undo": "catia_undo_last removes it",
+        }
+
+    def _clear_pending_update(self, part: Any) -> str:
+        """Run the full update UpdateObject leaves pending; return a warning or "".
+
+        After UpdateObject the part stays flagged as needing an update
+        although the feature is computed (field-checked on V5R20). Only when
+        CATIA says so, the full update runs (milliseconds on small parts). It
+        fails when an older feature is in error.
+        """
+        if _is_up_to_date(part, part) is not False:
+            return ""
+        try:
+            part.Update()
+            return ""
+        except Exception as error:
+            return (
+                f" WARNING: the full part update failed ({_error_text(error)}): another "
+                "feature is in error; call catia_check_part."
+            )
 
     def _rebuild_created(
         self,
@@ -1148,7 +1491,7 @@ class PartDesignTools:
         name = str(feature.Name)
         try:
             part.UpdateObject(feature)
-            return ""
+            return self._clear_pending_update(part)
         except Exception as first:
             failure: BaseException = first
             try:
@@ -1230,6 +1573,8 @@ class PartDesignTools:
             raise FeatureUpdateError(
                 f"CATIA could not compute '{name}': {_error_text(e)}. {cleanup}"
             ) from e
+        self._clear_pending_update(part)
+        self.conn.record_created(part, feature, "feature")
 
     def _topo_reference(self, kind: str, index: int) -> Any:
         """Resolve Face.N / Edge.N on the body's final shape to a Reference.
@@ -2043,7 +2388,7 @@ class PartDesignTools:
         # consumed, which this call did not create.
         note = self._update_created(
             part, feature, f"Boolean {op_label}", body=target_body, before=before,
-            removable=False,
+            removable=False, consumes=[str(reference_body.Name)],
         )
         return (
             f"Boolean {op_label} created: '{feature.Name}' "
@@ -2062,6 +2407,7 @@ class PartDesignTools:
         part.InWorkObject = new_body
         self._remember_body(part, new_body)
         part.UpdateObject(new_body)
+        self.conn.record_created(part, new_body, "body")
         self.conn.refresh_display()
         return (
             f"Part Design Body created: '{new_body.Name}'. "
