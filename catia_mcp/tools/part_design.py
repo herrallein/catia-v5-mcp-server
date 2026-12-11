@@ -890,13 +890,14 @@ class PartDesignTools:
         if before is not None and after is not None:
             removed = before - after
             if removed <= 0:
+                name = str(pocket.Name)
+                cleanup = self._remove_created_feature(part, pocket)
                 return (
-                    f"FEATURE_NO_EFFECT: pocket '{pocket.Name}' was created in "
-                    f"the tree but removed no material"
+                    f"FEATURE_NO_EFFECT: pocket '{name}' removed no material"
                     + (" in the requested direction" if explicit_direction
                        else " in either direction")
-                    + f" (volume stayed {before:.1f} mm3). Check that the "
-                    "profile intersects the solid."
+                    + f" (volume stayed {before:.1f} mm3). {cleanup} Check that "
+                    "the profile intersects the solid."
                 )
             flip_note = " (direction auto-flipped to reach material)" if flipped else ""
             return (
@@ -970,6 +971,34 @@ class PartDesignTools:
             part.Update()
         self.conn.refresh_display()
         return f"Groove (revolution cut) created: {angle}°. Feature: '{groove.Name}'"
+
+    def _remove_created_feature(self, part: Any, feature: Any) -> str:
+        """Delete a feature this tool call has just created and that had no
+        effect, so it does not stay in the tree. Only that feature is
+        selected; its sketch and everything else are left alone. Returns a
+        sentence for the tool result."""
+        name = str(feature.Name)
+        sel = self.conn.hso
+        try:
+            sel.Clear()
+            sel.Add(feature)
+            sel.Delete()
+        except Exception as e:
+            return (
+                f"The empty feature '{name}' could not be removed ({e}); delete "
+                "it with catia_delete_feature."
+            )
+        finally:
+            try:
+                sel.Clear()
+            except Exception:
+                pass
+        try:
+            part.Update()
+        except Exception:
+            pass
+        self.conn.refresh_display()
+        return f"The empty feature '{name}' was removed from the tree (its sketch is kept)."
 
     def _safe_update(self, part: Any, feature: Any) -> None:
         """Update a feature; if CATIA rejects it, remove the broken feature

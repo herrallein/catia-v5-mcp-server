@@ -6,6 +6,7 @@ Distance, angle, inertia, bounding box, and part property queries.
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any
 
@@ -66,6 +67,35 @@ def read_measurable_array(app: Any, measurable: Any, method: str, count: int) ->
             f"{method} returned {len(values)} values, expected {count}"
         )
     return values
+
+
+def _xyz(p: Any) -> dict[str, float]:
+    return {"x": round(p[0], 4) + 0.0, "y": round(p[1], 4) + 0.0, "z": round(p[2], 4) + 0.0}
+
+
+def _cross(a: Any, b: Any) -> list[float]:
+    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+
+
+def _unit(a: Any) -> list[float] | None:
+    n = math.sqrt(sum(c * c for c in a))
+    return None if n < 1e-12 else [c / n for c in a]
+
+
+def _edge_length_mm(measurable: Any, start: Any, mid: Any, end: Any) -> float | str:
+    """Measurable.Length, with its unit decided against the curve's own
+    points (mm): V5R20 was observed returning mm for Length while Area and
+    Volume are MKS, so the scale (1 or 1000) closest to the start-mid-end
+    polyline, which can only be shorter than the curve, is used."""
+    try:
+        raw = float(measurable.Length)
+    except Exception as e:
+        return f"unavailable: {e}"
+    poly = math.dist(start, mid) + math.dist(mid, end)
+    if raw <= 0 or poly <= 0:
+        return round(raw, 4)
+    best = min((1.0, 1000.0), key=lambda f: abs(math.log(raw * f / poly)))
+    return round(raw * best, 4)
 
 
 class MeasurementTools:
@@ -135,6 +165,27 @@ class MeasurementTools:
                 },
             },
             {
+                "name": "catia_get_element_info",
+                "description": (
+                    "Read-only geometry of one element of the active part: a "
+                    "face (Face.N: area mm2, centre, plane normal (sign not outward) for planar "
+                    "faces), an edge (Edge.N: length mm, line direction or "
+                    "circle centre/radius/normal/sweep) or a vertex "
+                    "(Vertex.N: point). Indices match catia_list_faces / "
+                    "catia_list_edges."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "element": {
+                            "type": "string",
+                            "description": "Face.N, Edge.N or Vertex.N",
+                        },
+                    },
+                    "required": ["element"],
+                },
+            },
+            {
                 "name": "catia_get_parameters",
                 "description": (
                     "List all user-defined and computed parameters of the active part. "
@@ -189,6 +240,8 @@ class MeasurementTools:
                 return self._get_inertia(arguments.get("density"))
             case "catia_get_bounding_box":
                 return self._get_bounding_box()
+            case "catia_get_element_info":
+                return self._get_element_info(arguments["element"])
             case "catia_get_parameters":
                 return self._get_parameters(arguments.get("filter"))
             case "catia_set_parameter":
@@ -472,11 +525,12 @@ class MeasurementTools:
 
     _BBOX_MAX_EDGES = 1000
 
-    def _edge_geometry(self, spa: Any, ref: Any) -> dict[str, Any]:
+    def _edge_geometry(self, spa: Any, ref: Any, measurable: Any = None) -> dict[str, Any]:
         """Classify one edge for the bounding box: its three curve points
         (start, mid, end, in mm) and, for circles and arcs, the axis
         extremes. Nothing in the model is created or modified."""
-        measurable = spa.GetMeasurable(ref)
+        if measurable is None:
+            measurable = spa.GetMeasurable(ref)
         pts = self._read_measurable_array(measurable, "GetPointsOnCurve", 9)
         start, mid, end = pts[0:3], pts[3:6], pts[6:9]
         try:
@@ -490,11 +544,21 @@ class MeasurementTools:
                 normal = None
             extremes = circle_extremes(center, normal, start, mid, end)
             if extremes is not None:
-                return {"kind": "circle", "points": extremes}
+                return {
+                    "kind": "circle",
+                    "points": extremes,
+                    "center": center,
+                    "normal": normal,
+                    "curve_points": (start, mid, end),
+                }
         chord = sum((a - b) ** 2 for a, b in zip(start, end)) ** 0.5
         half = sum((a - b) ** 2 for a, b in zip(start, mid)) ** 0.5
         straight = chord > 1e-9 and abs(2 * half - chord) <= 1e-6 * max(1.0, chord)
-        return {"kind": "line" if straight else "curve", "points": [start, mid, end]}
+        return {
+            "kind": "line" if straight else "curve",
+            "points": [start, mid, end],
+            "curve_points": (start, mid, end),
+        }
 
     def _get_bounding_box(self) -> str:
         # Measurable has no bounding-box method in any V5 release. The box
@@ -571,6 +635,66 @@ class MeasurementTools:
             "method": "; ".join(notes),
         }
         return json.dumps(result, indent=2)
+
+    def _get_element_info(self, element: str) -> str:
+        m = re.match(r"^(Face|Edge|Vertex)\.(\d+)$", element or "")
+        if not m:
+            raise ValueError(
+                f"'{element}' is not Face.N, Edge.N or Vertex.N (see "
+                "catia_list_faces / catia_list_edges)."
+            )
+        kind = m.group(1)
+        self.conn.ensure_connected()
+        part = self.conn.get_active_part()
+        ref = self._resolve_reference(part, element)
+        measurable = _bound_measurable(self._spa_workbench().GetMeasurable(ref))
+        info: dict[str, Any] = {"element": element, "kind": kind.lower()}
+
+        if kind == "Vertex":
+            p = self._read_measurable_array(measurable, "GetPoint", 3)
+            info["point_mm"] = _xyz(p)
+            return json.dumps(info, indent=2)
+
+        if kind == "Face":
+            try:
+                info["area_mm2"] = sig(measurable.Area * _M2_TO_MM2)
+            except Exception as e:
+                info["area_mm2"] = f"unavailable: {e}"
+            try:
+                info["center_mm"] = _xyz(self._read_measurable_array(measurable, "GetCOG", 3))
+            except Exception:
+                pass
+            try:
+                plane = self._read_measurable_array(measurable, "GetPlane", 9)
+                normal = _unit(_cross(plane[3:6], plane[6:9]))
+                if normal is not None:
+                    info["surface"] = "planar"
+                    info["plane_normal"] = [round(c, 6) + 0.0 for c in normal]
+                    info["normal_note"] = "plane normal; its sign is not oriented outward"
+            except Exception:
+                info["surface"] = "curved (no plane)"
+            return json.dumps(info, indent=2)
+
+        # Edge: geometry from points (mm), length unit calibrated on them.
+        geo = self._edge_geometry(None, ref, measurable=measurable)
+        start, mid, end = geo["curve_points"]
+        info["start_mm"], info["end_mm"] = _xyz(start), _xyz(end)
+        info["curve"] = geo["kind"]
+        if geo["kind"] == "circle":
+            c = geo["center"]
+            r = math.dist(start, c)
+            info["center_mm"] = _xyz(c)
+            info["radius_mm"] = round(r, 4)
+            if geo.get("normal") is not None:
+                info["normal"] = [round(v, 6) + 0.0 for v in geo["normal"]]
+            full = math.dist(start, end) <= 1e-6 * max(1.0, r)
+            info["full_circle"] = full
+        elif geo["kind"] == "line":
+            d = _unit([e - s for s, e in zip(start, end)])
+            if d is not None:
+                info["direction"] = [round(v, 6) + 0.0 for v in d]
+        info["length_mm"] = _edge_length_mm(measurable, start, mid, end)
+        return json.dumps(info, indent=2)
 
     def _get_parameters(self, name_filter: str | None = None) -> str:
         self.conn.ensure_connected()
