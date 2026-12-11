@@ -62,6 +62,35 @@ def test_remove_created_feature_reports_failure():
     assert "could not be removed" in msg and "catia_delete_feature" in msg
 
 
+class _Names:
+    def __init__(self, *names):
+        self.names = list(names)
+
+    @property
+    def Count(self):
+        return len(self.names)
+
+    def Item(self, i):
+        return SimpleNamespace(Name=self.names[i - 1])
+
+
+def test_remove_created_feature_says_when_catia_took_the_sketch_too():
+    """V5R20 deletes the absorbed profile sketch with the pocket (live run)."""
+    conn = SimpleNamespace(hso=_Sel(), refresh_display=lambda: None)
+    part = SimpleNamespace(Update=lambda: None)
+    tools = PartDesignTools(conn)
+    gone = tools._remove_created_feature(
+        part, SimpleNamespace(Name="Pocket.1"), SimpleNamespace(Sketches=_Names("Sketch.1")),
+        "Sketch.2",
+    )
+    assert "together with its sketch 'Sketch.2'" in gone and "draw the profile again" in gone
+    kept = tools._remove_created_feature(
+        part, SimpleNamespace(Name="Pocket.1"),
+        SimpleNamespace(Sketches=_Names("Sketch.1", "Sketch.2")), "Sketch.2",
+    )
+    assert "its sketch 'Sketch.2' is kept" in kept
+
+
 # --- 3. element info ----------------------------------------------------------
 
 

@@ -30,6 +30,10 @@ PLANE_MAP = {
 # Schema fragment: an element addressed by tree name, or [x, y, z] coordinates
 # (coordinates create a new 3D point on the fly).
 POINT_OR_NAME = {
+    "description": (
+        "Point: the tree name of an existing point (e.g. 'Point.1') or [x, y, z] in mm, "
+        "which creates a new point."
+    ),
     "oneOf": [
         {"type": "string", "description": "Name of an existing point element"},
         {
@@ -51,6 +55,12 @@ class GSDTools:
     def __init__(self, connection: CATIAConnection) -> None:
         self.conn = connection
         self._active_geoset_name: str | None = None
+        register = getattr(connection, "add_reset_listener", None)
+        if register is not None:
+            register(self._forget_geoset)
+
+    def _forget_geoset(self) -> None:
+        self._active_geoset_name = None
 
     # ────────────────────────────────────────────────────────────
     # Tool definitions

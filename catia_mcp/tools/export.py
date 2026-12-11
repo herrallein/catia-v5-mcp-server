@@ -6,11 +6,12 @@ Also includes screenshot capture.
 
 from __future__ import annotations
 
-import json
 import os
 from typing import Any
 
 from catia_mcp.connection import CATIAConnection
+from catia_mcp.files import OVERWRITE_PROPERTY, output_target, size_text
+from catia_mcp.imaging import bmp_size, bmp_to_png
 
 # CATIA export format identifiers
 FORMAT_MAP = {
@@ -40,7 +41,8 @@ class ExportTools:
                 "description": (
                     "Export the active document to a file. "
                     "Supported formats: STEP (.stp), IGES (.igs), STL (.stl), "
-                    "3DXML (.3dxml), VRML (.wrl), PDF (2D drawings)."
+                    "3DXML (.3dxml), VRML (.wrl), CGR (.cgr), PDF (drawings only). "
+                    "Fails if the file was not written."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -55,11 +57,11 @@ class ExportTools:
                         "format": {
                             "type": "string",
                             "description": (
-                                "Export format (optional if file extension is provided). "
-                                "One of: step, iges, stl, 3dxml, vrml"
+                                "Export format (optional if file extension is provided)."
                             ),
-                            "enum": ["step", "iges", "stl", "3dxml", "vrml"],
+                            "enum": sorted(FORMAT_MAP),
                         },
+                        "overwrite": OVERWRITE_PROPERTY,
                     },
                     "required": ["file_path"],
                 },
@@ -67,9 +69,9 @@ class ExportTools:
             {
                 "name": "catia_screenshot",
                 "description": (
-                    "Capture a screenshot of the current 3D view and save as image file. "
-                    "Supports JPG, BMP, TIFF (CATIA V5 cannot capture PNG; a .png path "
-                    "is saved as .jpg instead)."
+                    "Capture the current 3D view to an image file (.png, .jpg, .bmp, .tif). "
+                    "The image has the size of the CATIA viewer window; width and height "
+                    "are accepted but not applied."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -80,14 +82,13 @@ class ExportTools:
                         },
                         "width": {
                             "type": "integer",
-                            "description": "Image width in pixels (default: 1920)",
-                            "default": 1920,
+                            "description": "Not applied (CATIA captures the window size).",
                         },
                         "height": {
                             "type": "integer",
-                            "description": "Image height in pixels (default: 1080)",
-                            "default": 1080,
+                            "description": "Not applied (CATIA captures the window size).",
                         },
+                        "overwrite": OVERWRITE_PROPERTY,
                     },
                     "required": ["file_path"],
                 },
@@ -126,12 +127,14 @@ class ExportTools:
     def execute(self, tool_name: str, arguments: dict[str, Any]) -> str:
         match tool_name:
             case "catia_export":
-                return self._export(arguments["file_path"], arguments.get("format"))
+                return self._export(
+                    arguments["file_path"],
+                    arguments.get("format"),
+                    bool(arguments.get("overwrite", False)),
+                )
             case "catia_screenshot":
                 return self._screenshot(
-                    arguments["file_path"],
-                    arguments.get("width", 1920),
-                    arguments.get("height", 1080),
+                    arguments["file_path"], bool(arguments.get("overwrite", False))
                 )
             case "catia_set_view":
                 return self._set_view(arguments["view"])
@@ -140,7 +143,7 @@ class ExportTools:
             case _:
                 raise ValueError(f"Unknown export tool: {tool_name}")
 
-    def _export(self, file_path: str, fmt: str | None = None) -> str:
+    def _export(self, file_path: str, fmt: str | None = None, overwrite: bool = False) -> str:
         self.conn.ensure_connected()
         doc = self.conn.active_document
 
@@ -156,46 +159,39 @@ class ExportTools:
                 f"Unsupported export format: '{fmt}'. Supported: {supported}"
             )
 
-        # Ensure output directory exists
-        output_dir = os.path.dirname(file_path)
-        if output_dir and not os.path.exists(output_dir):
-            os.makedirs(output_dir, exist_ok=True)
+        with output_target(file_path, overwrite) as path, self.conn.file_alerts_off():
+            doc.ExportData(path, FORMAT_MAP[fmt_key])
+        return f"Exported to {path} ({size_text(path)}, format: {fmt_key.upper()})"
 
-        # CATIA V5 export via SaveAs with format specification
-        doc.ExportData(file_path, FORMAT_MAP[fmt_key])
+    # CatCaptureFormat: 2 = TIFF, 4 = BMP, 5 = JPEG (CATIA V5 has no PNG).
+    CAPTURE_FORMATS = {".jpg": 5, ".jpeg": 5, ".bmp": 4, ".tif": 2, ".tiff": 2}
 
-        size_info = ""
-        if os.path.exists(file_path):
-            size_bytes = os.path.getsize(file_path)
-            if size_bytes > 1024 * 1024:
-                size_info = f" ({size_bytes / (1024*1024):.1f} MB)"
-            elif size_bytes > 1024:
-                size_info = f" ({size_bytes / 1024:.1f} KB)"
-            else:
-                size_info = f" ({size_bytes} bytes)"
-
-        return f"Exported to {file_path}{size_info} (format: {fmt_key.upper()})"
-
-    def _screenshot(self, file_path: str, width: int = 1920, height: int = 1080) -> str:
+    def _screenshot(self, file_path: str, overwrite: bool = False) -> str:
         self.conn.ensure_connected()
-
-        # Ensure output directory exists
-        output_dir = os.path.dirname(file_path)
-        if output_dir and not os.path.exists(output_dir):
-            os.makedirs(output_dir, exist_ok=True)
-
-        # CatCaptureFormat: 2 = TIFF, 4 = BMP, 5 = JPEG (no PNG in CATIA V5)
-        capture_formats = {".jpg": 5, ".jpeg": 5, ".bmp": 4, ".tif": 2, ".tiff": 2}
         ext = os.path.splitext(file_path)[1].lower()
-        capture_format = capture_formats.get(ext)
-        if capture_format is None:
-            file_path = os.path.splitext(file_path)[0] + ".jpg"
-            capture_format = 5
-
+        if ext != ".png" and ext not in self.CAPTURE_FORMATS:
+            raise ValueError(
+                f"Unsupported image extension '{ext or '(none)'}'. Use .png, .jpg, .bmp or .tif."
+            )
         viewer = self.conn.active_window.ActiveViewer
-        viewer.CaptureToFile(capture_format, file_path)
-
-        return f"Screenshot saved to {file_path} ({width}x{height})"
+        with output_target(file_path, overwrite) as path:
+            if ext == ".png":
+                bmp_path = path + ".capture.bmp"
+                try:
+                    viewer.CaptureToFile(4, bmp_path)
+                    with open(bmp_path, "rb") as handle:
+                        bmp = handle.read()
+                    with open(path, "wb") as handle:
+                        handle.write(bmp_to_png(bmp))
+                    width, height = bmp_size(bmp)
+                finally:
+                    if os.path.exists(bmp_path):
+                        os.remove(bmp_path)
+                size_note = f"{width}x{height} px, "
+            else:
+                viewer.CaptureToFile(self.CAPTURE_FORMATS[ext], path)
+                size_note = ""
+        return f"Screenshot saved to {path} ({size_note}{size_text(path)}, CATIA window size)"
 
     def _set_view(self, view: str) -> str:
         self.conn.ensure_connected()

@@ -239,11 +239,6 @@ class KinematicsTools:
                             ),
                         },
                     },
-                    "anyOf": [
-                        {"required": ["value"]},
-                        {"required": ["length_mm"]},
-                        {"required": ["angle_deg"]},
-                    ],
                 },
             },
         ]
@@ -562,6 +557,10 @@ class KinematicsTools:
     # ── Tool: drive mechanism ─────────────────────────────────────────
 
     def _drive_mechanism(self, args: dict[str, Any]) -> str:
+        # Checked here rather than with a top-level anyOf in the schema: the
+        # Claude API rejects anyOf/oneOf/allOf at the top of input_schema.
+        if all(args.get(key) is None for key in ("value", "length_mm", "angle_deg")):
+            raise ValueError("Provide one of 'value', 'length_mm', or 'angle_deg'.")
         root = self.conn.get_active_product()
         mechs = self._iter_mechanisms(root)
         if not mechs:

@@ -27,6 +27,14 @@ class SketcherTools:
         self.conn = connection
         self._active_sketch: Any | None = None
         self._active_factory: Any | None = None
+        register = getattr(connection, "add_reset_listener", None)
+        if register is not None:
+            register(self._forget_handles)
+
+    def _forget_handles(self) -> None:
+        """COM handles from an old CATIA session are dead after a reconnect."""
+        self._active_sketch = None
+        self._active_factory = None
 
     def get_tool_definitions(self) -> list[dict[str, Any]]:
         return [

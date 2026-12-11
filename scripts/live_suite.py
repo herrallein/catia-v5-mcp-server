@@ -1,0 +1,329 @@
+"""Live regression suite against a running CATIA V5 (Windows only).
+
+Starts the server over stdio in write mode, builds NEW unsaved test documents
+and checks the results against hand-computed values. It never opens, saves or
+closes the user's documents: it only closes the documents it created itself,
+without saving, and checks at the end that the open-document list is exactly
+what it was at the start.
+
+    python scripts/live_suite.py --out C:/temp/live
+        [--only box,export,...]
+
+Writes <out>/live_report.json and exports into <out>. Exit code 1 on failure.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import math
+import os
+import re
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+REPO = Path(__file__).resolve().parents[1]
+TOLERANCE = 1e-3  # relative
+
+
+class SuiteFailure(AssertionError):
+    pass
+
+
+def payload(result: Any) -> Any:
+    """structuredContent, else JSON text, else the plain text."""
+    if result.structuredContent is not None:
+        return result.structuredContent
+    text = "\n".join(getattr(item, "text", "") for item in result.content)
+    try:
+        return json.loads(text)
+    except ValueError:
+        return text
+
+
+def close(actual: float, expected: float, what: str) -> None:
+    if not math.isclose(actual, expected, rel_tol=TOLERANCE, abs_tol=1e-6):
+        raise SuiteFailure(f"{what}: expected {expected:.6g}, got {actual:.6g}")
+
+
+class Suite:
+    def __init__(self, session: ClientSession, out: Path, read_only_params: Any) -> None:
+        self.s = session
+        self.out = out
+        self.read_only_params = read_only_params
+        self.log: list[dict[str, Any]] = []
+        self.created: list[str] = []
+
+    async def call(
+        self, tool: str, args: dict[str, Any] | None = None, ok: bool | None = True
+    ) -> Any:
+        """Call a tool; ok=True/False asserts the outcome, ok=None accepts both."""
+        start = time.monotonic()
+        result = await asyncio.wait_for(self.s.call_tool(tool, args or {}), timeout=180)
+        data = payload(result)
+        self.log.append(
+            {
+                "tool": tool,
+                "args": args or {},
+                "isError": result.isError,
+                "seconds": round(time.monotonic() - start, 2),
+                "result": data if isinstance(data, (dict, list)) else str(data)[:2000],
+            }
+        )
+        if ok is True and result.isError:
+            raise SuiteFailure(f"{tool}{args or ''} failed: {data}")
+        if ok is False and not result.isError:
+            raise SuiteFailure(f"{tool}{args or ''} should have failed: {data}")
+        return data
+
+    async def documents(self) -> list[str]:
+        data = await self.call("catia_list_documents")
+        return [doc["name"] for doc in data] if isinstance(data, list) else []
+
+    async def new_part(self) -> str:
+        before = set(await self.documents())
+        await self.call("catia_new_part")
+        added = sorted(set(await self.documents()) - before)
+        if len(added) != 1:
+            raise SuiteFailure(f"new part not identified: {added}")
+        self.created.append(added[0])
+        return added[0]
+
+    async def close_created(self) -> None:
+        while self.created:
+            name = self.created[-1]
+            info = await self.call("catia_get_active_document_info")
+            active = info.get("name") if isinstance(info, dict) else None
+            if active != name:
+                raise SuiteFailure(
+                    f"active document is {active!r}, not the test document {name!r}; "
+                    "not closing anything"
+                )
+            await self.call("catia_close_document", {"save": False})
+            self.created.pop()
+
+    async def close_sketch(self) -> str:
+        """Close the open sketch and return its name (from the tool's message)."""
+        text = str(await self.call("catia_close_sketch"))
+        match = re.search(r"Sketch '([^']+)' closed", text)
+        if not match:
+            raise SuiteFailure(f"sketch name missing in {text!r}")
+        return match.group(1)
+
+    async def volume(self) -> float:
+        return float((await self.call("catia_get_inertia"))["volume_mm3"])
+
+    async def count(self, tool: str) -> int:
+        data = await self.call(tool)
+        return len(data) if isinstance(data, list) else 0
+
+    async def edges_along_z(self) -> list[str]:
+        names = []
+        for edge in await self.call("catia_list_edges"):
+            info = await self.call("catia_get_element_info", {"element": edge["name"]})
+            direction = info.get("direction") if isinstance(info, dict) else None
+            if direction and abs(abs(direction[2]) - 1) < 1e-6:
+                names.append(edge["name"])
+        return names
+
+    # ── scenarios ──────────────────────────────────────────────
+
+    async def scenario_box(self) -> None:
+        """50x30x10 box, one R2 vertical fillet, Ø8 through pocket, Pad length 20."""
+        await self.new_part()
+        await self.call("catia_create_sketch", {"plane": "xy"})
+        await self.call("catia_sketch_rectangle", {"x1": 0, "y1": 0, "x2": 50, "y2": 30})
+        sketch = await self.close_sketch()
+        await self.call("catia_pad", {"height": 10, "sketch_name": sketch})
+        close(await self.volume(), 15000.0, "box volume")
+        box = await self.call("catia_get_bounding_box")
+        close(box["dimensions"]["length_x"], 50, "box x")
+        close(box["dimensions"]["length_y"], 30, "box y")
+        close(box["dimensions"]["length_z"], 10, "box z")
+        if (await self.count("catia_list_faces"), await self.count("catia_list_edges")) != (6, 12):
+            raise SuiteFailure("box should have 6 faces and 12 edges")
+
+        vertical = await self.edges_along_z()
+        if len(vertical) != 4:
+            raise SuiteFailure(f"expected 4 vertical edges, got {vertical}")
+        await self.call("catia_fillet", {"radius": 2, "edge_name": vertical[0]})
+        fillet_loss = (4 - math.pi) * 10
+        close(await self.volume(), 15000 - fillet_loss, "volume after fillet")
+        if await self.count("catia_list_faces") != 7:
+            raise SuiteFailure("fillet should add one face")
+
+        await self.call("catia_create_sketch", {"plane": "xy"})
+        await self.call("catia_sketch_circle", {"cx": 25, "cy": 15, "radius": 4})
+        sketch = await self.close_sketch()
+        hole = math.pi * 16 * 10
+        # Without 'direction' the pocket flips to the side that has material.
+        await self.call("catia_pocket", {"depth": 10, "sketch_name": sketch})
+        close(await self.volume(), 15000 - fillet_loss - hole, "volume after Ø8 pocket")
+        if await self.count("catia_list_faces") != 8:
+            raise SuiteFailure("pocket should add one cylindrical face")
+
+        # A pinned direction that cuts nothing: the pocket removes itself and
+        # must say truthfully whether CATIA took the sketch with it.
+        await self.call("catia_create_sketch", {"plane": "xy"})
+        await self.call("catia_sketch_circle", {"cx": 10, "cy": 10, "radius": 3})
+        sketch = await self.close_sketch()
+        features = len((await self.call("catia_list_features")))
+        empty = await self.call(
+            "catia_pocket", {"depth": 5, "sketch_name": sketch, "direction": "reverse"}, ok=None
+        )
+        if "FEATURE_NO_EFFECT" in str(empty):
+            if len(await self.call("catia_list_features")) != features:
+                raise SuiteFailure("the empty pocket stayed in the tree")
+            if f"'{sketch}'" not in str(empty):
+                raise SuiteFailure(f"cleanup message does not name the sketch: {empty}")
+        hole += 0 if "FEATURE_NO_EFFECT" in str(empty) else math.pi * 9 * 5
+        close(await self.volume(), 15000 - fillet_loss - hole, "volume after 2nd pocket")
+
+        areas = []
+        for face in await self.call("catia_list_faces"):
+            info = await self.call("catia_get_element_info", {"element": face["name"]})
+            areas.append(info.get("area_mm2", 0))
+        if not any(math.isclose(area, 2 * math.pi * 4 * 10, rel_tol=1e-4) for area in areas):
+            raise SuiteFailure(f"no Ø8 hole wall of 251.327 mm2 among {areas}")
+
+        params = await self.call("catia_get_parameters", {"filter": "Pad.1"})
+        length = next(
+            (p["name"] for p in params if "FirstLimit" in p["name"] and "Length" in p["name"]),
+            None,
+        ) if isinstance(params, list) else None
+        if length is None:
+            raise SuiteFailure(f"Pad.1 length parameter not found in {params}")
+        await self.call("catia_set_parameter", {"name": length, "value": 20})
+        close(await self.volume(), 30000 - 2 * fillet_loss - hole, "volume after Pad=20")
+
+        inertia = await self.call("catia_get_inertia", {"density": 7850})
+        close(inertia["mass_kg"], (30000 - 2 * fillet_loss - hole) * 1e-9 * 7850, "steel mass")
+
+    async def scenario_agent_interface(self) -> None:
+        """Schema, status, read-only server and error codes seen by an agent."""
+        tools = (await self.s.list_tools()).tools
+        if len(tools) < 113 or any(t.annotations is None for t in tools):
+            raise SuiteFailure("every tool must carry annotations")
+        bad = await self.call("catia_pad", {"height": 5, "sketch": "x"}, ok=False)
+        if bad.get("code") != "INVALID_ARGUMENT":
+            raise SuiteFailure(f"unknown argument not rejected: {bad}")
+        status = await self.call("catia_status")
+        if status["data"]["worker_busy"]:
+            raise SuiteFailure("worker should be idle between calls")
+
+        async with stdio_client(self.read_only_params) as (read, write):
+            async with ClientSession(read, write) as ro:
+                await ro.initialize()
+                listed = {t.name for t in (await ro.list_tools()).tools}
+                if "catia_pad" in listed or "catia_status" not in listed:
+                    raise SuiteFailure("read-only listing is wrong")
+                refused = payload(await ro.call_tool("catia_pad", {"height": 5}))
+                if refused.get("code") != "READ_ONLY_MODE":
+                    raise SuiteFailure(f"read-only server ran catia_pad: {refused}")
+                launch = await ro.call_tool("catia_connect", {"launch": True})
+                if "Launched" in str(payload(launch)):
+                    raise SuiteFailure("read-only server must not start CATIA")
+
+    async def scenario_export(self) -> None:
+        """STEP export refuses to overwrite; PNG screenshot is a real PNG."""
+        await self.new_part()
+        await self.call("catia_create_sketch", {"plane": "xy"})
+        await self.call("catia_sketch_circle", {"cx": 0, "cy": 0, "radius": 10})
+        await self.call("catia_close_sketch")
+        await self.call("catia_pad", {"height": 5})
+        step = self.out / "cylinder.stp"
+        png = self.out / "cylinder.png"
+        for path in (step, png):
+            if path.exists():
+                path.unlink()
+        await self.call("catia_export", {"file_path": str(step)})
+        exists = await self.call("catia_export", {"file_path": str(step)}, ok=False)
+        if exists.get("code") != "FILE_EXISTS":
+            raise SuiteFailure(f"overwrite not refused: {exists}")
+        await self.call("catia_export", {"file_path": str(step), "overwrite": True})
+        if not step.read_bytes().startswith(b"ISO-10303-21"):
+            raise SuiteFailure("STEP file header missing")
+        await self.call("catia_screenshot", {"file_path": str(png)})
+        if not png.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"):
+            raise SuiteFailure("screenshot is not a PNG")
+
+
+SCENARIOS = ["agent_interface", "box", "export"]
+
+
+async def run(out: Path, only: list[str]) -> dict[str, Any]:
+    env = dict(os.environ, PYTHONPATH=str(REPO))
+    env.setdefault("CATIA_MCP_LOG", str(out / "server.log"))
+    write_params = StdioServerParameters(command=sys.executable, args=["-m", "catia_mcp"], env=env)
+    ro_params = StdioServerParameters(
+        command=sys.executable, args=["-m", "catia_mcp", "--read-only"], env=env
+    )
+    report: dict[str, Any] = {"scenarios": {}, "started": time.strftime("%Y-%m-%d %H:%M:%S")}
+    async with stdio_client(write_params) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            suite = Suite(session, out, ro_params)
+            status = await suite.call("catia_status")
+            if status["data"]["worker_busy"]:
+                raise SuiteFailure("server busy at start")
+            await suite.call("catia_connect")
+            documents_before = await suite.documents()
+            report["documents_before"] = documents_before
+            for name in only:
+                start = time.monotonic()
+                first_log = len(suite.log)
+                try:
+                    await getattr(suite, f"scenario_{name}")()
+                    outcome: dict[str, Any] = {"ok": True}
+                except Exception as error:  # report every scenario
+                    while isinstance(error, BaseExceptionGroup) and len(error.exceptions) == 1:
+                        error = error.exceptions[0]
+                    outcome = {"ok": False, "error": f"{type(error).__name__}: {error}"}
+                finally:
+                    try:
+                        await suite.close_created()
+                    except Exception as error:
+                        outcome = {"ok": False, "error": f"cleanup: {error}"}
+                outcome["seconds"] = round(time.monotonic() - start, 1)
+                outcome["calls"] = suite.log[first_log:]
+                report["scenarios"][name] = outcome
+                mark = "PASS" if outcome["ok"] else "FAIL"
+                print(f"{mark} {name} ({outcome['seconds']} s)"
+                      + ("" if outcome["ok"] else f": {outcome['error']}"), flush=True)
+            documents_after = await suite.documents()
+            report["documents_after"] = documents_after
+            report["documents_unchanged"] = documents_after == documents_before
+    report["ok"] = report["documents_unchanged"] and all(
+        item["ok"] for item in report["scenarios"].values()
+    )
+    return report
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--out", required=True, help="Folder for the report and exports")
+    parser.add_argument("--only", default=",".join(SCENARIOS), help="Comma-separated scenarios")
+    args = parser.parse_args()
+    out = Path(args.out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    names = [name.strip() for name in args.only.split(",") if name.strip()]
+    unknown = sorted(set(names) - set(SCENARIOS))
+    if unknown:
+        parser.error(f"unknown scenarios {unknown}; known: {SCENARIOS}")
+    report = asyncio.run(run(out, names))
+    (out / "live_report.json").write_text(
+        json.dumps(report, indent=1, ensure_ascii=False, default=str), encoding="utf-8"
+    )
+    print("documents unchanged:", report["documents_unchanged"])
+    print("RESULT:", "PASS" if report["ok"] else "FAIL")
+    return 0 if report["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

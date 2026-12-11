@@ -10,6 +10,7 @@ import os
 from typing import Any
 
 from catia_mcp.connection import CATIAConnection
+from catia_mcp.files import OVERWRITE_PROPERTY, output_target, size_text
 
 
 class DocumentTools:
@@ -23,12 +24,21 @@ class DocumentTools:
             {
                 "name": "catia_connect",
                 "description": (
-                    "Connect to CATIA V5. Attaches to a running instance or launches a new one. "
-                    "Must be called before any other CATIA tool."
+                    "Attach to the running CATIA V5 and report its version. Other tools attach "
+                    "automatically, so this is only needed to check the connection. CATIA is "
+                    "never started unless launch=true."
                 ),
                 "inputSchema": {
                     "type": "object",
-                    "properties": {},
+                    "properties": {
+                        "launch": {
+                            "type": "boolean",
+                            "description": (
+                                "Start CATIA when none is running (slow, can take minutes; "
+                                "not allowed in read-only mode). Default false."
+                            ),
+                        },
+                    },
                 },
             },
             {
@@ -87,7 +97,10 @@ class DocumentTools:
             },
             {
                 "name": "catia_save_document",
-                "description": "Save the active CATIA document. Optionally save to a new path (Save As).",
+                "description": (
+                    "Save the active CATIA document. Only on the user's request. With file_path "
+                    "it is Save As; a never-saved document needs file_path."
+                ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -95,12 +108,16 @@ class DocumentTools:
                             "type": "string",
                             "description": "Optional new file path for Save As",
                         },
+                        "overwrite": OVERWRITE_PROPERTY,
                     },
                 },
             },
             {
                 "name": "catia_close_document",
-                "description": "Close the active CATIA document.",
+                "description": (
+                    "Close the active CATIA document. With save=false (default) unsaved "
+                    "changes are discarded without a prompt."
+                ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -136,7 +153,7 @@ class DocumentTools:
     def execute(self, tool_name: str, arguments: dict[str, Any]) -> str:
         match tool_name:
             case "catia_connect":
-                return self.conn.connect()
+                return self.conn.connect(launch=bool(arguments.get("launch", False)))
             case "catia_disconnect":
                 return self.conn.disconnect()
             case "catia_new_part":
@@ -146,7 +163,9 @@ class DocumentTools:
             case "catia_open_document":
                 return self._open_document(arguments["file_path"])
             case "catia_save_document":
-                return self._save_document(arguments.get("file_path"))
+                return self._save_document(
+                    arguments.get("file_path"), bool(arguments.get("overwrite", False))
+                )
             case "catia_close_document":
                 return self._close_document(arguments.get("save", False))
             case "catia_list_documents":
@@ -200,22 +219,41 @@ class DocumentTools:
         doc = docs.Open(file_path)
         return f"Opened document: '{doc.Name}' from {file_path}"
 
-    def _save_document(self, file_path: str | None = None) -> str:
+    @staticmethod
+    def _never_saved(doc: Any) -> bool:
+        try:
+            return not str(doc.Path or "").strip()
+        except Exception:
+            return False
+
+    def _save_document(self, file_path: str | None = None, overwrite: bool = False) -> str:
         doc = self.conn.active_document
         if file_path:
-            doc.SaveAs(file_path)
-            return f"Document saved as: {file_path}"
-        else:
+            with output_target(file_path, overwrite) as path, self.conn.file_alerts_off():
+                doc.SaveAs(path)
+            return f"Document saved as: {path} ({size_text(path)})"
+        if self._never_saved(doc):
+            raise ValueError(
+                f"'{doc.Name}' has never been saved, so it has no file yet. Pass file_path "
+                "(for example C:\\work\\part.CATPart) to save it."
+            )
+        with self.conn.file_alerts_off():
             doc.Save()
-            return f"Document '{doc.Name}' saved"
+        return f"Document '{doc.Name}' saved"
 
     def _close_document(self, save: bool = False) -> str:
         doc = self.conn.active_document
         name = doc.Name
-        if save:
-            doc.Save()
-        doc.Close()
-        return f"Document '{name}' closed" + (" (saved)" if save else "")
+        if save and self._never_saved(doc):
+            raise ValueError(
+                f"'{name}' has never been saved; save it first with catia_save_document "
+                "and file_path, or close with save=false to discard it."
+            )
+        with self.conn.file_alerts_off():
+            if save:
+                doc.Save()
+            doc.Close()
+        return f"Document '{name}' closed" + (" (saved)" if save else " (changes discarded)")
 
     def _list_documents(self) -> str:
         self.conn.ensure_connected()

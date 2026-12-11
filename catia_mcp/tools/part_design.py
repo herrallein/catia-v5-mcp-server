@@ -11,7 +11,11 @@ import json
 import re
 from typing import Any
 
-from catia_mcp.connection import CATIAConnection, resolve_in_work_body
+from catia_mcp.connection import (
+    CATIAConnection,
+    _collection_contains_name,
+    resolve_in_work_body,
+)
 from catia_mcp.tools.topology import topology_references
 
 _BOOLEAN_OPS: dict[str, tuple[str, str]] = {
@@ -891,7 +895,7 @@ class PartDesignTools:
             removed = before - after
             if removed <= 0:
                 name = str(pocket.Name)
-                cleanup = self._remove_created_feature(part, pocket)
+                cleanup = self._remove_created_feature(part, pocket, body, str(sketch.Name))
                 return (
                     f"FEATURE_NO_EFFECT: pocket '{name}' removed no material"
                     + (" in the requested direction" if explicit_direction
@@ -972,11 +976,14 @@ class PartDesignTools:
         self.conn.refresh_display()
         return f"Groove (revolution cut) created: {angle}°. Feature: '{groove.Name}'"
 
-    def _remove_created_feature(self, part: Any, feature: Any) -> str:
+    def _remove_created_feature(
+        self, part: Any, feature: Any, body: Any = None, sketch_name: str | None = None
+    ) -> str:
         """Delete a feature this tool call has just created and that had no
         effect, so it does not stay in the tree. Only that feature is
-        selected; its sketch and everything else are left alone. Returns a
-        sentence for the tool result."""
+        selected, but CATIA also deletes the profile sketch it absorbed
+        (field-verified on V5R20), so the result says whether the sketch is
+        still there. Returns a sentence for the tool result."""
         name = str(feature.Name)
         sel = self.conn.hso
         try:
@@ -998,7 +1005,15 @@ class PartDesignTools:
         except Exception:
             pass
         self.conn.refresh_display()
-        return f"The empty feature '{name}' was removed from the tree (its sketch is kept)."
+        removed = f"The empty feature '{name}' was removed from the tree"
+        if not sketch_name:
+            return removed + "."
+        if _collection_contains_name(getattr(body, "Sketches", None), sketch_name):
+            return f"{removed}; its sketch '{sketch_name}' is kept."
+        return (
+            f"{removed} together with its sketch '{sketch_name}' (CATIA deletes the profile "
+            "with the feature): draw the profile again before retrying."
+        )
 
     def _safe_update(self, part: Any, feature: Any) -> None:
         """Update a feature; if CATIA rejects it, remove the broken feature

@@ -5,6 +5,21 @@ All notable changes to this project are documented here.
 ## [Unreleased]
 
 ### Added
+- **Agent interface**: server instructions sent at initialization; a title
+  and MCP annotations on every tool; closed input schemas
+  (`additionalProperties: false`), so misspelt arguments are rejected.
+- **`catia_status`** (read-only): running call, queue and limits, answered
+  without touching COM.
+- **Call time limit** `CATIA_MCP_CALL_TIMEOUT` (default 100 s):
+  `CATIA_BUSY_OR_BLOCKED` instead of an endless wait; queued calls past the
+  limit are dropped before they reach CATIA.
+- **Error codes** `FILE_NOT_FOUND`, `FILE_EXISTS`, `CATIA_NOT_RUNNING`,
+  `INTERNAL_ERROR`, `OPERATION_FAILED`; COM errors carry the CATIA
+  description, source and HRESULT instead of a raw tuple.
+- **`overwrite`** on save, export and screenshot; `launch` on
+  `catia_connect`.
+- **`scripts/live_suite.py`**: live regression run against CATIA through MCP
+  on new unsaved documents.
 - **`catia_get_element_info`** (read-only): area, centre and plane normal of
   a face, length and line direction or circle centre/radius/normal of an
   edge, point of a vertex, by `Face.N` / `Edge.N` / `Vertex.N`. Edge
@@ -17,8 +32,26 @@ All notable changes to this project are documented here.
   called: on V5R20 `Documents.Open` on one stalled the COM worker past the
   client timeout. Existing files open exactly as before.
 - **A pocket that removes no material no longer stays in the tree**: the
-  `FEATURE_NO_EFFECT` pocket the call has just created is deleted (its
-  sketch is kept) and the result says so.
+  `FEATURE_NO_EFFECT` pocket the call has just created is deleted. CATIA
+  deletes the absorbed profile sketch with it (live-checked on V5R20); the
+  result now says so instead of claiming the sketch was kept.
+- **CATIA is no longer started by ordinary tool calls**: they attach to a
+  running CATIA or return `CATIA_NOT_RUNNING`; read-only mode never starts it.
+- **Save/export/screenshot could hang on CATIA's overwrite dialog**: file
+  alerts are off during the write, existing targets need `overwrite=true`
+  and are restored if the write fails. Saving a never-saved document asks
+  for `file_path` instead of opening a dialog.
+- **`catia_export` reported success for files that were never written**, and
+  its schema refused `stp`, `igs`, `cgr` and `pdf` although they are handled.
+- **`catia_screenshot`** wrote `.jpg` for a `.png` request and reported a
+  size it never applied; `.png` is now converted from a BMP capture, and the
+  result states the real pixel size.
+- **`catia_kin_drive_mechanism` schema** had `anyOf` at the top level, which
+  the Claude API rejects for a whole tool list.
+- **Inertia measurement left a measure object behind** when reading the
+  matrix failed.
+- Cached sketch and geometrical-set handles are dropped on disconnect or
+  reconnect; the log moved out of the package folder and rotates.
 - **Topology was enumerated on the last feature, not on the solid** (V5R20
   field test): after a fillet or pocket, `catia_list_faces` /
   `catia_list_edges`, `Face.N` / `Edge.N` resolution and the bounding box

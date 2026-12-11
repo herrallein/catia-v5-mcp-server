@@ -97,10 +97,10 @@ def test_authenticated_client_lists_tools_and_gets_structured_errors(monkeypatch
         ):
             await session.initialize()
             tools = await session.list_tools()
-            assert len(tools.tools) == 112
+            assert len(tools.tools) == 113
             result = await session.call_tool("catia_list_documents", {})
             assert result.isError is True
-            assert result.structuredContent["code"] == "COM_ERROR"
+            assert result.structuredContent["code"] == "OPERATION_FAILED"
             # The server keeps serving after an ordinary error.
             again = await session.call_tool("catia_list_documents", {})
             assert again.isError is True
