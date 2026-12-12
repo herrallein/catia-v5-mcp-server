@@ -89,6 +89,7 @@ class ScriptTools:
                 "return the value instead."
             )
         self.conn.ensure_connected()
+        # a script may activate documents on purpose, so the raw call is kept
         result = self.conn.app.SystemService.Evaluate(
             code, _VBSCRIPT, function, list(arguments.get("args") or [])
         )

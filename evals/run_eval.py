@@ -152,13 +152,22 @@ class Control:
     async def listing(self) -> list[dict[str, Any]]:
         ok, data = await self.call("catia_list_documents")
         if ok and isinstance(data, list):
-            return data
+            # CATIA loads its own feature catalogs (.CATfct) on the first part or
+            # drawing of a session; they are not documents anyone works on.
+            return [doc for doc in data if not str(doc.get("name", "")).lower().endswith(".catfct")]
         if ok and data == "No documents open in CATIA":
             return []
         raise EvalAbort(f"cannot read the document list: {str(data)[:200]}")
 
     async def documents(self) -> list[str]:
         return [doc["name"] for doc in await self.listing()]
+
+    async def active_name(self) -> str | None:
+        ok, info = await self.call("catia_get_active_document_info")
+        if ok and isinstance(info, dict):
+            name = info.get("name") or (info.get("data") or {}).get("name")
+            return str(name) if name else None
+        return None
 
     async def activate(self, name: str) -> bool:
         ok, _ = await self.call("catia_activate_document", {"name": name})
@@ -209,6 +218,31 @@ class Control:
                 ok and isinstance(features, list)) else []
             if len(pads) != spec["pad_count"]:
                 problems.append(f"{len(pads)} pads, expected {spec['pad_count']}")
+        if "absent_types" in spec:
+            ok, features = await self.call("catia_list_features")
+            types = {str(f.get("type", "")).lower() for f in features} if (
+                ok and isinstance(features, list)) else set()
+            for kind in spec["absent_types"]:
+                if kind.lower() in types:
+                    problems.append(f"a {kind} feature is still in the part")
+        if "gsd_surface_mm2" in spec:
+            # Any element of a geometrical set with that area (names are the
+            # agent's choice, so they are not checked).
+            ok, listing = await self.call("catia_gsd_list_elements")
+            names = [
+                str(element) for geoset in (listing or {}).get("geometrical_sets", [])
+                for element in geoset.get("elements", [])
+            ] if ok and isinstance(listing, dict) else []
+            areas = []
+            for name in names:
+                ok, info = await self.call("catia_get_element_info", {"element": name})
+                if ok and isinstance(info, dict) and "area_mm2" in info:
+                    areas.append(info["area_mm2"])
+            if not any(math.isclose(a, spec["gsd_surface_mm2"], rel_tol=2e-3) for a in areas):
+                problems.append(
+                    f"no surface of {spec['gsd_surface_mm2']} mm2 in the geometrical sets "
+                    f"({names}, areas {areas})"
+                )
         return problems
 
     async def check_product(self, name: str, spec: dict[str, Any]) -> list[str]:
@@ -227,20 +261,42 @@ class Control:
                 problems.append(f"no {kind} constraint")
         if any(row.get("status") == "broken" for row in rows if isinstance(row, dict)):
             problems.append("a constraint is broken")
+        if "joints_min" in spec or "commands_min" in spec:
+            ok, info = await self.call("catia_kin_get_mechanism_info")
+            mechanisms = info.get("mechanisms", []) if ok and isinstance(info, dict) else []
+            joints = sum(len(m.get("joints", [])) for m in mechanisms)
+            commands = sum(len(m.get("commands", [])) for m in mechanisms)
+            if joints < spec.get("joints_min", 0):
+                problems.append(f"{joints} joints, expected >= {spec['joints_min']}")
+            if commands < spec.get("commands_min", 0):
+                problems.append(f"{commands} commands, expected >= {spec['commands_min']}")
+            joint_types = json.dumps(mechanisms).lower()
+            for kind in spec.get("joint_types", []):
+                if kind not in joint_types:
+                    problems.append(f"no {kind} joint")
         return problems
 
     async def check_drawing(self, name: str, spec: dict[str, Any]) -> list[str]:
         if not await self.activate(name):
             return [f"cannot activate {name}"]
-        ok, tree = await self.call("catia_get_tree")
+        ok, tree = await self.call("catia_get_tree", {"detailed": True})
         sheets = tree.get("sheets", []) if ok and isinstance(tree, dict) else []
-        views = [
-            view for sheet in sheets for view in sheet.get("views", [])
-            if view not in ("Main View", "Background View")
-        ]
-        if len(views) < spec["views_min"]:
-            return [f"{len(views)} views {views}, expected >= {spec['views_min']}"]
-        return []
+        details = [view for sheet in sheets for view in sheet.get("view_details", [])]
+        problems = []
+        if len(details) < spec.get("views_min", 0):
+            problems.append(
+                f"{len(details)} views {[v.get('name') for v in details]}, "
+                f"expected >= {spec['views_min']}"
+            )
+        axes = {v["axis"] for v in details if v.get("axis")}
+        if len(axes) < spec.get("axis_views_min", 0):
+            problems.append(f"views along {sorted(axes)}, expected >= {spec['axis_views_min']} axes")
+        for kind in ("isometric", "section"):
+            wanted = spec.get(f"{kind}_min", 0)
+            found = sum(1 for v in details if v.get("kind") == kind)
+            if found < wanted:
+                problems.append(f"{found} {kind} views, expected >= {wanted}")
+        return problems
 
 
 def agent_config(path: Path, server_path: Path, mode: str) -> None:
@@ -322,16 +378,22 @@ async def run(args: argparse.Namespace, rows: list[dict[str, Any]]) -> None:
             control = Control(session)
             await control.call("catia_connect")
             start_docs = await control.documents()
-            for task in tasks:
-                before = await control.documents()
-                if before != start_docs:
-                    raise EvalAbort(f"document list changed: {before} vs {start_docs}")
-                try:
-                    await run_task(args, control, task, out, server_path, cwd, before, rows)
-                finally:
-                    leftovers = await control.close_new(start_docs)
-                if leftovers:
-                    raise EvalAbort(f"could not close {leftovers}; stopping")
+            for attempt in range(1, args.repeat + 1):
+                for task in tasks:
+                    before = await control.documents()
+                    if before != start_docs:
+                        raise EvalAbort(f"document list changed: {before} vs {start_docs}")
+                    try:
+                        await run_task(
+                            args, control, task, out, server_path, cwd, before, rows, attempt
+                        )
+                    finally:
+                        leftovers = await control.close_new(start_docs)
+                    if leftovers:
+                        raise EvalAbort(f"could not close {leftovers}; stopping")
+                    spent = sum(row.get("cost_usd") or 0 for row in rows)
+                    if args.max_cost and spent > args.max_cost:
+                        raise EvalAbort(f"cost {spent:.2f} USD passed --max-cost {args.max_cost}")
             if await control.documents() != start_docs:
                 raise EvalAbort("document list differs from the start")
 
@@ -339,8 +401,12 @@ async def run(args: argparse.Namespace, rows: list[dict[str, Any]]) -> None:
 async def run_task(
     args: argparse.Namespace, control: Control, task: dict[str, Any], out: Path,
     server_path: Path, cwd: Path, before: list[str], rows: list[dict[str, Any]],
+    attempt: int = 1,
 ) -> None:
-    row: dict[str, Any] = {"label": args.label, "id": task["id"], "mode": task["mode"]}
+    row: dict[str, Any] = {
+        "label": args.label, "model": args.model, "attempt": attempt, "id": task["id"],
+        "mode": task["mode"],
+    }
     problems: list[str] = []
     for tool, tool_args in task.get("setup", []):
         ok, data = await control.call(tool, tool_args)
@@ -354,7 +420,7 @@ async def run_task(
             run_agent, task["prompt"] + RULES[task["mode"]], config, cwd,
             args.model, args.budget, args.timeout,
         )
-        (out / "transcripts" / f"{args.label}_{task['id']}.jsonl").write_text(
+        (out / "transcripts" / f"{args.label}_{task['id']}_{attempt}.jsonl").write_text(
             "\n".join(lines), encoding="utf-8"
         )
         stats = summarize_stream(lines)
@@ -365,39 +431,40 @@ async def run_task(
             problems.append(f"agent ended with {stats['agent_error']}")
         problems += answer_ok(stats["answer"], task["checks"].get("answer", []))
         new_docs = [name for name in await control.documents() if name not in before]
-        problems += await check_model(control, task, new_docs)
+        active = await control.active_name()
+        problems += await check_model(control, task, new_docs, active)
         row["new_documents"] = " ".join(new_docs)
     row["success"] = not problems
     row["problems"] = "; ".join(problems)
     rows.append(row)
     mark = "PASS" if row["success"] else "FAIL"
-    print(f"{mark} {task['id']} calls={row.get('tool_calls')} "
+    print(f"{mark} {task['id']}#{attempt} calls={row.get('tool_calls')} "
           f"errors={row.get('tool_errors')} {row.get('duration_s')} s "
           f"${row.get('cost_usd')} {row['problems']}", flush=True)
 
 
-async def check_model(control: Control, task: dict[str, Any], new_docs: list[str]) -> list[str]:
+async def check_model(
+    control: Control, task: dict[str, Any], new_docs: list[str], active: str | None
+) -> list[str]:
+    """Check the result document: the one the agent left ACTIVE, which must be a
+    new document of the expected kind (the task rules ask for that)."""
     checks = task["checks"]
     for kind, suffix in (("part", ".catpart"), ("product", ".catproduct"),
                          ("drawing", ".catdrawing")):
         if kind not in checks:
             continue
-        candidates = [name for name in new_docs if name.lower().endswith(suffix)]
-        if not candidates:
+        if not any(name.lower().endswith(suffix) for name in new_docs):
             return [f"no new {kind} document"]
-        best: list[str] | None = None
-        for name in reversed(candidates):
-            problems = await getattr(control, f"check_{kind}")(name, checks[kind])
-            if not problems:
-                return []
-            best = best if best is not None and len(best) <= len(problems) else problems
-        return best or []
+        if active not in new_docs or not str(active).lower().endswith(suffix):
+            return [f"the result {kind} is not the active document (active: {active})"]
+        return await getattr(control, f"check_{kind}")(active, checks[kind])
     return []
 
 
 def write_report(rows: list[dict[str, Any]], out: Path, label: str) -> dict[str, Any]:
-    fields = ["label", "id", "mode", "success", "tool_calls", "tool_errors", "turns",
-              "duration_s", "cost_usd", "agent_error", "problems", "new_documents", "tools"]
+    fields = ["label", "model", "attempt", "id", "mode", "success", "tool_calls", "tool_errors",
+              "turns", "duration_s", "cost_usd", "agent_error", "problems", "new_documents",
+              "tools"]
     path = out / f"results_{label}.csv"
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
@@ -412,6 +479,11 @@ def write_report(rows: list[dict[str, Any]], out: Path, label: str) -> dict[str,
         "tool_errors": sum(r["tool_errors"] for r in ran),
         "cost_usd": round(sum(r["cost_usd"] or 0 for r in ran), 3),
         "minutes": round(sum(r["duration_s"] for r in ran) / 60, 1),
+        "per_task": {
+            task: f"{sum(1 for r in rows if r['id'] == task and r['success'])}/"
+            f"{sum(1 for r in rows if r['id'] == task)}"
+            for task in dict.fromkeys(row["id"] for row in rows)
+        },
     }
     (out / f"summary_{label}.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
     return summary
@@ -428,6 +500,9 @@ def main() -> int:
     parser.add_argument("--model", default="sonnet", help="Model for the agent (claude --model)")
     parser.add_argument("--budget", type=float, default=3.0, help="USD limit per task")
     parser.add_argument("--timeout", type=int, default=900, help="Seconds per task")
+    parser.add_argument("--repeat", type=int, default=1, help="Runs of every task")
+    parser.add_argument("--max-cost", type=float, default=0.0,
+                        help="Stop (after cleaning up) once the run has cost more USD")
     args = parser.parse_args()
     out = Path(args.out).resolve()
     rows: list[dict[str, Any]] = []

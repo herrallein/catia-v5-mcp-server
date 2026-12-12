@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from catia_mcp.connection import CATIAConnection
+from catia_mcp.connection import CATIAConnection, evaluate
 
 # Plane name mapping
 PLANE_MAP = {
@@ -824,8 +824,8 @@ class SketcherTools:
             elem = geom.Item(i)
             info: dict[str, Any] = {"index": i, "name": str(elem.Name)}
             try:
-                values = list(app.SystemService.Evaluate(
-                    self._VBS_GEOMETRY, 0, "catia_mcp_geo", [elem]
+                values = list(evaluate(
+                    app, self._VBS_GEOMETRY, 0, "catia_mcp_geo", [elem]
                 ))
             except Exception:
                 values = ["unknown"]

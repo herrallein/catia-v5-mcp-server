@@ -91,7 +91,11 @@ class Suite:
 
     async def documents(self) -> list[str]:
         data = await self.call("catia_list_documents")
-        return [doc["name"] for doc in data] if isinstance(data, list) else []
+        # CATIA's own feature catalogs (.CATfct) load with the first part or
+        # drawing of a fresh session; they are not documents.
+        return [
+            doc["name"] for doc in data if not str(doc["name"]).lower().endswith(".catfct")
+        ] if isinstance(data, list) else []
 
     async def new_part(self, name: str | None = None) -> str:
         return await self.new_document("catia_new_part", name)
@@ -531,7 +535,8 @@ class Suite:
         # the MCP client validates structuredContent against outputSchema
         listed = await self.s.call_tool("catia_list_documents", {})
         items = listed.structuredContent["data"]["items"]
-        if [d["name"] for d in items] != await self.documents():
+        names = [d["name"] for d in items if not d["name"].lower().endswith(".catfct")]
+        if names != await self.documents():
             raise SuiteFailure("structured list differs from the text answer")
 
         async with stdio_client(self.script_params) as (read, write):
@@ -564,6 +569,12 @@ class Suite:
         views = (await self.call("catia_get_tree"))["sheets"][0]["views"]
         if "Iso" not in views:
             raise SuiteFailure(f"isometric view missing: {views}")
+        details = (await self.call("catia_get_tree", {"detailed": True}))["sheets"][0][
+            "view_details"]
+        kinds = {d["name"]: (d["kind"], d["axis"]) for d in details}
+        if kinds.get("Iso") != ("isometric", None) or ("front", "+z") not in kinds.values():
+            raise SuiteFailure(f"view details wrong: {details}")
+        await self.call("catia_drawing_list_view_geometry", {"view_name": "Iso"}, ok=False)
         fitted = await self.s.call_tool("catia_capture_view", {"fit": True})
         if fitted.isError or "sheet fitted" not in payload(fitted):
             raise SuiteFailure(f"drawing sheet not fitted: {payload(fitted)}")

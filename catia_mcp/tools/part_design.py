@@ -1755,7 +1755,8 @@ class PartDesignTools:
             raise ValueError(
                 "Pass both 'dir1_edge' and 'dir2_edge' ('Edge.N' from "
                 "catia_list_edges, two adjacent edges sharing a corner), "
-                "or neither."
+                "or neither: without edges dir1 is X and dir2 is Y (a single "
+                "row along Y: dir1_count 1, dir2_count N)."
             )
         if dir1_edge:
             ref1 = self._topo_reference("Edge", self._topo_index(dir1_edge, "Edge"))
@@ -1772,15 +1773,30 @@ class PartDesignTools:
 
         before = self._body_volume_mm3(part, body)
         part.InWorkObject = body
-        pattern = sf.AddNewRectPattern(
-            feature,
-            d1_count, d2_count,
-            d1_spacing, d2_spacing,
-            1, 1,          # position of the original along dir1/dir2
-            ref1, ref2,    # direction references
-            False, False,  # reversed dir1/dir2
-            0.0,           # rotation angle
-        )
+        try:
+            pattern = sf.AddNewRectPattern(
+                feature,
+                d1_count, d2_count,
+                d1_spacing, d2_spacing,
+                1, 1,          # position of the original along dir1/dir2
+                ref1, ref2,    # direction references
+                False, False,  # reversed dir1/dir2
+                0.0,           # rotation angle
+            )
+        except Exception as error:
+            hresult = error.args[0] if getattr(error, "args", None) else None
+            unusable = "8000FFFF" in str(error).upper() or hresult == -2147418113
+            if not dir1_edge or not unusable:
+                raise
+            # V5R20 answers a bare 0x8000FFFF for edges it cannot use as
+            # directions (seen in the agent evaluation).
+            raise ValueError(
+                f"CATIA rejected {dir1_edge} and {dir2_edge} as pattern directions "
+                f"({error}). They must be two STRAIGHT edges that meet at one corner, "
+                "one along each direction (catia_list_edges with direction='x' and "
+                "direction='y', sharing an end point). Or pass neither edge: dir1 is "
+                "then X and dir2 is Y (a single row along Y: dir1_count 1, dir2_count N)."
+            ) from error
 
         self._safe_update(part, pattern)
         self.conn.refresh_display()

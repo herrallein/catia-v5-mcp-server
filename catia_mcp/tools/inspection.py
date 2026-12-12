@@ -22,6 +22,7 @@ from catia_mcp.connection import (
     CATIAConnection,
     body_has_no_solid,
     com_type_name,
+    evaluate,
     resolve_in_work_body,
 )
 from catia_mcp.imaging import bmp_to_png
@@ -39,6 +40,25 @@ _VBS_VIEWPOINT = (
     " u(0), u(1), u(2), v.FieldOfView)\n"
     "End Function\n"
 )
+
+
+_VBS_PROJECTION = (
+    "Function catia_mcp_projection(gb)\n"
+    "    Dim a, b, c, d, e, f\n"
+    "    gb.GetProjectionPlane a, b, c, d, e, f\n"
+    "    catia_mcp_projection = Array(a, b, c, d, e, f)\n"
+    "End Function\n"
+)
+
+
+def _sight_axis(plane: list[float]) -> str | None:
+    """'+z', '-x' ... for a view whose normal (V1 x V2) is a part axis, else None."""
+    a, b = plane[:3], plane[3:]
+    normal = (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+    for i, axis in enumerate("xyz"):
+        if abs(abs(normal[i]) - 1.0) < 1e-6:
+            return ("+" if normal[i] > 0 else "-") + axis
+    return None
 
 
 def _flag(call: Any) -> bool | None:
@@ -84,7 +104,9 @@ class InspectionTools:
                     "their elements, parameter count, whether the part is up to date. "
                     "Product: components (recursive). Drawing: sheets and views. Use it first "
                     "to learn names before calling other tools. detailed=true adds per-feature "
-                    "status (up to date, deactivated) and the sketch each feature uses."
+                    "status (up to date, deactivated) and the sketch each feature uses; on a "
+                    "drawing, each view's kind (front, isometric, section, detail ...) and the "
+                    "part axis it looks along (view_details), to check the views you made."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -210,14 +232,17 @@ class InspectionTools:
             for i in range(1, sheets.Count + 1):
                 sheet = sheets.Item(i)
                 views = sheet.Views
-                tree["sheets"].append({
+                entry: dict[str, Any] = {
                     "name": str(sheet.Name),
                     "views": [
                         str(views.Item(j).Name)
                         for j in range(1, views.Count + 1)
                         if budget.take()
                     ],
-                })
+                }
+                if detailed:
+                    entry["view_details"] = self._view_details(views)
+                tree["sheets"].append(entry)
         else:
             tree["type"] = kind.upper() or "unknown"
         if budget.skipped:
@@ -225,6 +250,47 @@ class InspectionTools:
                 f"{budget.skipped} more item(s) not listed; call again with a higher limit"
             )
         return json.dumps(tree, indent=2, ensure_ascii=False)
+
+    _MAX_VIEW_DETAILS = 40
+
+    def _view_details(self, views: Any) -> list[dict[str, Any]]:
+        """Kind (CatViewType) and projection of every view except the sheet's
+        main and background views."""
+        from catia_mcp.tools.drawing import VIEW_KINDS
+
+        details: list[dict[str, Any]] = []
+        for j in range(1, views.Count + 1):
+            if len(details) >= self._MAX_VIEW_DETAILS:
+                details.append({"note": f"only the first {self._MAX_VIEW_DETAILS} views are listed"})
+                break
+            view = views.Item(j)
+            try:
+                code = int(view.ViewType)
+            except Exception:
+                code = None
+            if code in (0, 13):
+                continue  # background and main view
+            item: dict[str, Any] = {
+                "name": str(view.Name),
+                "kind": VIEW_KINDS.get(code, f"type {code}"),
+            }
+            try:
+                plane = [
+                    round(float(v), 6)
+                    for v in evaluate(
+                        self.conn.app, _VBS_PROJECTION, 0, "catia_mcp_projection", [view.GenerativeBehavior]
+                    )
+                ]
+                item["projection_plane"] = plane
+                item["axis"] = _sight_axis(plane)
+            except Exception:
+                item["axis"] = None
+            try:
+                item["scale"] = float(view.Scale)
+            except Exception:
+                pass
+            details.append(item)
+        return details
 
     def _part_tree(self, part: Any, detailed: bool, budget: _Budget) -> dict[str, Any]:
         app = getattr(self.conn, "app", None)
@@ -461,8 +527,8 @@ class InspectionTools:
             if not keep_view and not flat:
                 saved = [
                     float(v)
-                    for v in self.conn.app.SystemService.Evaluate(
-                        _VBS_VIEWPOINT, 0, "catia_mcp_viewpoint", [viewpoint]
+                    for v in evaluate(
+                        self.conn.app, _VBS_VIEWPOINT, 0, "catia_mcp_viewpoint", [viewpoint]
                     )
                 ]
         handle, path = tempfile.mkstemp(prefix="catia_mcp_view_", suffix=".bmp")

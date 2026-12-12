@@ -152,9 +152,16 @@ def test_element_info_line_length_in_metres_is_rescaled(monkeypatch):
     assert out["direction"] == [1.0, 0.0, 0.0]
 
 
-def test_element_info_rejects_tree_names(monkeypatch):
+def test_element_info_measures_tree_named_elements(monkeypatch):
+    # GSD surface (Faz 6): Area in m2, Perimeter in mm, as read on V5R20
+    tools = _info_tools(
+        monkeypatch, SimpleNamespace(Area=1e-3, Perimeter=130.0), {"GetCOG": [20, 0, 12.5]}
+    )
+    info = json.loads(tools._get_element_info("Extrude.1"))
+    assert info["kind"] == "surface" and info["area_mm2"] == 1000
+    assert info["perimeter_mm"] == 130 and info["center_mm"] == {"x": 20, "y": 0, "z": 12.5}
     tools = _info_tools(monkeypatch, SimpleNamespace(), {})
-    with pytest.raises(ValueError):
+    with pytest.raises(RuntimeError, match="measures nothing"):
         tools._get_element_info("Pad.1")
 
 

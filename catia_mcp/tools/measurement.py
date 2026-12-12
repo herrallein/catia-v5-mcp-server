@@ -11,7 +11,12 @@ import re
 from typing import Any
 
 from catia_mcp.agent_meta import FeatureUpdateError, describe_com_error, is_com_error
-from catia_mcp.connection import CATIAConnection, body_has_no_solid, com_type_name
+from catia_mcp.connection import (
+    CATIAConnection,
+    body_has_no_solid,
+    com_type_name,
+    evaluate,
+)
 from catia_mcp.tools.topology import (
     box_of,
     circle_extremes,
@@ -61,7 +66,7 @@ def read_measurable_array(app: Any, measurable: Any, method: str, count: int) ->
         "    catia_mcp_out = a\n"
         "End Function\n"
     )
-    result = app.SystemService.Evaluate(code, 0, "catia_mcp_out", [measurable])
+    result = evaluate(app, code, 0, "catia_mcp_out", [measurable])
     values = [float(v) for v in result]
     if len(values) != count:
         raise RuntimeError(
@@ -171,16 +176,21 @@ class MeasurementTools:
                     "Read-only geometry of one element of the active part: a "
                     "face (Face.N: area mm2, centre, plane normal (sign not outward) for planar "
                     "faces), an edge (Edge.N: length mm, line direction or "
-                    "circle centre/radius/normal/sweep) or a vertex "
-                    "(Vertex.N: point). Indices match catia_list_faces / "
-                    "catia_list_edges."
+                    "circle centre/radius/normal/sweep), a vertex "
+                    "(Vertex.N: point), or an element by its tree name, such as a GSD "
+                    "surface, curve or point ('Extrude.1': area, perimeter, length, centre; "
+                    "a solid feature such as 'Pad.1' also gives volume_mm3, kind 'solid'). "
+                    "Indices match catia_list_faces / catia_list_edges."
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "element": {
                             "type": "string",
-                            "description": "Face.N, Edge.N or Vertex.N",
+                            "description": (
+                                "Face.N, Edge.N, Vertex.N, or a tree name such as "
+                                "'Extrude.1' (catia_gsd_list_elements)"
+                            ),
                         },
                     },
                     "required": ["element"],
@@ -294,7 +304,7 @@ class MeasurementTools:
         is SystemService.Evaluate running a VBScript function that declares
         the array locally and returns it.
         """
-        raw = self.conn.app.SystemService.Evaluate(script, 0, func, params)
+        raw = evaluate(self.conn.app, script, 0, func, params)
         return [float(v) for v in raw]
 
     def _read_measurable_array(self, measurable: Any, method: str, count: int) -> list[float]:
@@ -495,7 +505,8 @@ class MeasurementTools:
             raise ValueError(
                 f"Body '{body.Name}' has no solid yet, so there is nothing to measure "
                 "(measuring an empty body would also break later measurements of it "
-                "in CATIA). Create a feature first."
+                "in CATIA). Create a feature first. A surface or curve in a geometrical "
+                "set is measured with catia_get_element_info(<its name>)."
             )
         ref = part.CreateReferenceFromObject(body)
 
@@ -687,17 +698,54 @@ class MeasurementTools:
         return json.dumps(result, indent=2)
 
     def _get_element_info(self, element: str) -> str:
-        m = re.match(r"^(Face|Edge|Vertex)\.(\d+)$", element or "")
-        if not m:
+        element = str(element or "").strip()
+        if not element or any(c in element for c in "*?,"):
             raise ValueError(
-                f"'{element}' is not Face.N, Edge.N or Vertex.N (see "
-                "catia_list_faces / catia_list_edges)."
+                "Give one element name: Face.N, Edge.N or Vertex.N from catia_list_faces / "
+                "catia_list_edges, or a tree name such as 'Extrude.1' or 'GeoSet/Line.1' "
+                "(no wildcards or commas)."
             )
-        kind = m.group(1)
+        m = re.match(r"^(Face|Edge|Vertex)\.(\d+)$", element)
         self.conn.ensure_connected()
         part = self.conn.get_active_part()
         ref = self._resolve_reference(part, element)
-        return json.dumps(self.element_info(kind, element, ref), indent=2)
+        if not m:
+            return json.dumps(self.named_element_info(element, ref), indent=2)
+        return json.dumps(self.element_info(m.group(1), element, ref), indent=2)
+
+    def named_element_info(self, element: str, ref: Any) -> dict[str, Any]:
+        """Area, perimeter, length, centre or point of a tree-named element, e.g. a
+        GSD surface, curve or point (field-checked on V5R20: Area in m2, Length and
+        Perimeter in mm)."""
+        measurable = _bound_measurable(self._spa_workbench().GetMeasurable(ref))
+        info: dict[str, Any] = {"element": element}
+        readings = (
+            ("volume_mm3", lambda: sig(float(measurable.Volume) * 1e9)),
+            ("area_mm2", lambda: sig(float(measurable.Area) * _M2_TO_MM2)),
+            ("perimeter_mm", lambda: sig(float(measurable.Perimeter))),
+            ("length_mm", lambda: sig(float(measurable.Length))),
+            ("center_mm", lambda: _xyz(self._read_measurable_array(measurable, "GetCOG", 3))),
+            ("point_mm", lambda: _xyz(self._read_measurable_array(measurable, "GetPoint", 3))),
+        )
+        for key, read in readings:
+            try:
+                info[key] = read()
+            except Exception:
+                continue
+        if len(info) == 1:
+            raise RuntimeError(
+                f"CATIA measures nothing on '{element}' (no area, length or point). "
+                "A sketch is read with catia_sketch_get_geometry; a body's volume and "
+                "mass come from catia_get_inertia."
+            )
+        if "volume_mm3" in info:
+            info["note"] = "a solid: area_mm2 is its whole surface area"
+        info["kind"] = (
+            "solid" if "volume_mm3" in info
+            else "surface" if "area_mm2" in info else "curve" if "length_mm" in info
+            else "point" if "point_mm" in info else "element"
+        )
+        return info
 
     def element_info(self, kind: str, element: str, ref: Any) -> dict[str, Any]:
         """Geometry of one topology cell (Face, Edge or Vertex) from its Reference."""
@@ -814,8 +862,8 @@ class MeasurementTools:
         measurable = self._spa_workbench().GetMeasurable(ref1)
         try:
             angle = float(
-                self.conn.app.SystemService.Evaluate(
-                    self._VBS_ANGLE, 0, "catia_mcp_angle", [measurable, ref2]
+                evaluate(
+                    self.conn.app, self._VBS_ANGLE, 0, "catia_mcp_angle", [measurable, ref2]
                 )
             )
         except Exception as error:
