@@ -9,9 +9,10 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 from typing import Any
 
-from catia_mcp.connection import CATIAConnection
+from catia_mcp.connection import CATIAConnection, evaluate
 
 # Product.Position.GetComponents fills a caller array, which late-bound
 # Python cannot pass by reference; VBScript through Evaluate can.
@@ -393,6 +394,15 @@ class AssemblyTools:
             root = product.ReferenceProduct
         except Exception:
             root = product
+        if re.match(r"^(face|edge|vertex)\.\d+$", element.strip(), re.IGNORECASE):
+            raise ValueError(
+                f"'{element}' is a topology name from catia_list_faces / catia_list_edges; "
+                "assembly constraints cannot reference those through automation. Use an "
+                "origin plane of the component ('xy plane', 'yz plane', 'zx plane') or a "
+                "plane or line in one of its geometrical sets ('GeoSet/Plane.1'), and "
+                "the offset value to place it (e.g. a top face 20 mm up = 'xy plane' "
+                "with offset 20)."
+            )
         path = f"{root.Name}/{component.Name}/!{element}"
         try:
             return root.CreateReferenceFromName(path)
@@ -493,8 +503,8 @@ class AssemblyTools:
         )
 
     def _position(self, component: Any) -> list[float]:
-        raw = self.conn.app.SystemService.Evaluate(
-            _VBS_POSITION, 0, "catia_mcp_position", [component]
+        raw = evaluate(
+            self.conn.app, _VBS_POSITION, 0, "catia_mcp_position", [component]
         )
         values = [float(v) for v in raw]
         if len(values) != 12:

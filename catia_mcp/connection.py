@@ -26,6 +26,49 @@ except ImportError:
     HAS_COM = False
 
 
+def evaluate(app: Any, code: str, language: int, function: str, args: list[Any]) -> Any:
+    """SystemService.Evaluate that keeps the active document.
+
+    Field-checked on V5R20 (Faz 6): Evaluate can make another open document
+    the active one (an assembly turned into the part last created), so the
+    next tool, or the user, would work on the wrong document. The document
+    active before the call is activated again when it changed; when that
+    fails the call fails too, instead of answering on the wrong document.
+    """
+    try:
+        active = app.ActiveDocument
+        active_name = str(active.Name)
+    except Exception:
+        return app.SystemService.Evaluate(code, language, function, args)
+    try:
+        result = app.SystemService.Evaluate(code, language, function, args)
+    except Exception:
+        _restore_active(app, active, active_name, strict=False)
+        raise
+    _restore_active(app, active, active_name, strict=True)
+    return result
+
+
+def _restore_active(app: Any, active: Any, name: str, *, strict: bool) -> None:
+    try:
+        if str(app.ActiveDocument.Name) == name:
+            return
+        active.Activate()
+        now = str(app.ActiveDocument.Name)
+        if now == name:
+            return
+        problem = f"still '{now}'"
+    except Exception as error:
+        problem = str(error)
+    logger.error("Could not re-activate %s after Evaluate: %s", name, problem)
+    if strict:
+        raise RuntimeError(
+            f"CATIA made another document active during the call and '{name}' could "
+            f"not be made active again ({problem}). Call "
+            f"catia_activate_document('{name}') before the next tool."
+        )
+
+
 _VBS_TYPENAME = (
     "Function catia_mcp_typename(o)\n    catia_mcp_typename = TypeName(o)\nEnd Function\n"
 )
@@ -41,7 +84,7 @@ def com_type_name(app: Any, obj: Any) -> str:
     if app is None:
         return "unknown"
     try:
-        return str(app.SystemService.Evaluate(_VBS_TYPENAME, 0, "catia_mcp_typename", [obj]))
+        return str(evaluate(app, _VBS_TYPENAME, 0, "catia_mcp_typename", [obj]))
     except Exception:
         return "unknown"
 

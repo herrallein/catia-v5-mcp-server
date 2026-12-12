@@ -20,6 +20,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from catia_mcp.agent_meta import UnsupportedOperationError
 from catia_mcp.connection import CATIAConnection, resolve_in_work_body
 from catia_mcp.tools.measurement import read_measurable_array
 from catia_mcp.tools.topology import topology_references
@@ -43,6 +44,30 @@ _ISO_VECTORS = (
     -0.7071067811865476, 0.7071067811865476, 0.0,
     -0.4082482904638631, -0.4082482904638631, 0.8164965809277261,
 )
+
+
+def _remove_view(sheet: Any, view: Any) -> None:
+    """Remove a view from its sheet; never raises (cleanup after a failure)."""
+    views = sheet.Views
+    try:
+        name = str(view.Name)
+        for i in range(views.Count, 0, -1):
+            if str(views.Item(i).Name) == name:
+                views.Remove(i)
+                return
+    except Exception:
+        pass
+
+
+# CatViewType, read back on V5R20 from views made by these tools (Faz 6):
+# 0 background, 1 front, 2 left, 3 right, 4 top, 5 bottom, 6 rear,
+# 8 isometric, 9 section view, 10 section cut, 11 detail, 13 main.
+# 7 and 12 follow the CatViewType order and were not produced live.
+VIEW_KINDS = {
+    1: "front", 2: "left", 3: "right", 4: "top", 5: "bottom", 6: "rear",
+    7: "auxiliary", 8: "isometric", 9: "section", 10: "section_cut", 11: "detail",
+    12: "unfolded", 13: "main",
+}
 
 
 class DraftingTools:
@@ -75,7 +100,8 @@ class DraftingTools:
                     "NOT exposed here (GeometricElements shows only the axis "
                     "and Factory2D items). To dimension generative views use "
                     "catia_drawing_generate_dimensions. Defaults to the last "
-                    "view of the active sheet."
+                    "view of the active sheet. A view with nothing drawn in it "
+                    "answers UNSUPPORTED_CAPABILITY."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -521,7 +547,23 @@ class DraftingTools:
 
         sheet = drawing.Sheets.ActiveSheet
         view = sheet.Views.Add(args.get("name") or "Front View")
+        try:
+            return self._define_view(
+                view, sheet, part_doc, target_body, body_name, face_plane, face_name, plane,
+                angle, args, (vx1, vy1, vz1, vx2, vy2, vz2),
+            )
+        except Exception:
+            # never leave an empty, unconfigured view behind (field-checked:
+            # Views.Remove works on V5R20)
+            _remove_view(sheet, view)
+            raise
 
+    def _define_view(
+        self, view: Any, sheet: Any, part_doc: Any, target_body: Any, body_name: Any,
+        face_plane: Any, face_name: Any, plane: str, angle: Any, args: dict[str, Any],
+        vectors: tuple[float, ...],
+    ) -> str:
+        vx1, vy1, vz1, vx2, vy2, vz2 = vectors
         gb = view.GenerativeBehavior
         if target_body is not None:
             # gb.Document accepts a Body and then draws that body only
@@ -602,11 +644,14 @@ class DraftingTools:
             except Exception:
                 name = "<unnamed>"
             elements.append({"index": i, "name": name})
-        if not elements:
-            return (
-                f"View '{view.Name}' exposes no 2D geometry. For a "
-                "generative view, make sure it was updated "
-                "(catia_drawing_add_view updates automatically)."
+        sketched = [e for e in elements if not e["name"].startswith("AbsoluteAxis")]
+        if not sketched:
+            raise UnsupportedOperationError(
+                f"View '{view.Name}' has no 2D elements drawn in it. The geometry CATIA "
+                "projects from the 3D part (generated lines and circles) is not exposed to "
+                "automation on V5R20 (checked: GeometricElements and Selection.Search both "
+                "see only the view axis), so it cannot be listed or picked here. Measure on "
+                "the 3D part instead (catia_get_element_info, catia_measure_distance)."
             )
         import json as _json
 
@@ -846,10 +891,7 @@ class DraftingTools:
             define(view)
             return view
         except Exception:
-            try:
-                sheet.Views.Remove(view.Name)
-            except Exception:
-                pass
+            _remove_view(sheet, view)
             raise
 
     @staticmethod

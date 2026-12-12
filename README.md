@@ -91,6 +91,15 @@ This MCP server exposes **121 tools** that let an AI agent:
   an isometric drawing view (`catia_drawing_add_view(plane="isometric")`).
   `Reframe` also fits a drawing sheet, so `catia_capture_view(fit=true)`
   works there.
+  Faz 6, live-checked on R20: `DrawingView.ViewType` gives the view kind (0
+  background, 1 front, 2 left, 3 right, 4 top, 5 bottom, 6 rear, 8 isometric,
+  9 section view, 10 section cut, 11 detail, 13 main) and
+  `GetProjectionPlane` (through VBScript) its axis; the geometry a view
+  projects from the part is not reachable (GeometricElements and
+  Selection.Search see only the view axis); `Views.Remove(index)` removes a
+  view; `Measurable.Area` of a GSD surface is in m2, `Length` and `Perimeter`
+  in mm; a fresh CATIA session loads its `.CATfct` feature catalogs as
+  documents with the first part or drawing.
 - **V5R21 (2011)**: connection, diagnostics, parameters, views, screenshots
   and saving confirmed through the server, with no cache issue (issue #18).
   On this release, sketch point coordinates cannot be read through late
@@ -379,7 +388,7 @@ every document). `catia_status` lists the server's own documents.
 
 ### Agent evaluation
 
-`python evals/run_eval.py --out C:/temp/eval` gives the twelve tasks of
+`python evals/run_eval.py --out C:/temp/eval` gives the eighteen tasks of
 `evals/tasks.jsonl` to Claude Code (`claude -p`, only this MCP server, no
 built-in tools, Sonnet by default) and checks the result on the model the
 agent left in CATIA (volume, bounding box, feature count, components and
@@ -388,7 +397,12 @@ the agent's server with `--protect-open-documents`; read tasks prepare a part
 and run the agent in `--read-only` mode. The runner closes, without saving,
 only documents that appeared during a task and were never saved to disk, and
 stops (after cleaning up) if the document list does not come back or anything
-fails. Do not work in CATIA while it runs.
+fails. Do not work in CATIA while it runs. `--repeat N` runs every task N
+times, `--model haiku` picks the agent model, `--only W5_hole_pattern,...`
+picks tasks and `--max-cost` stops (after cleaning up) when the total cost
+passes the limit. A write task also fails when the result document is not the
+active document the agent left (an agent that ends on a part of its
+assembly has not finished).
 
 Results on CATIA V5R20 (Sonnet, 2026-12-11):
 
@@ -399,7 +413,32 @@ Results on CATIA V5R20 (Sonnet, 2026-12-11):
 | read tasks, this version | 3/3 | 1.7 | 0 | $0.13 | 0.5 min |
 | read tasks, before Faz 0 (940d35a) | 3/3 | 9.3 | 0 | $0.08 | 0.8 min |
 
-The first run's failures: one task expectation was wrong (W6), a part added
+Faz 6 (2026-12-12) added six harder tasks: a GSD surface (W10), a revolute
+joint with a 30 degree command (W11), a sketch on a face (W12), a fillet on
+one named edge (W13), correcting a mistake with `catia_undo_last` (W14) and
+a section view (W15); W9 also checks the view kinds.
+
+| Run | Tasks passed | Mean tool calls | Tool errors | Cost | Time |
+|---|---|---|---|---|---|
+| Sonnet, the six new tasks and W9, first run | 7/7 | — | — | $0.81 | — |
+| Sonnet, the same seven tasks, 3 times each | 21/21 | 12.9 | 0 | $1.98 | — |
+| Haiku, all 18 tasks, 3 times each | 52/54 | 13.6 | 14 | $0.40 | 21.9 min |
+| Haiku, W5 W8 W10 W11 after the fixes, 3 times each | 10/12 | 22.8 | 8 | $0.14 | 7.0 min |
+| Haiku, W11 after the active document fix, 3 times | 3/3 | 26.0 | 0 | $0.04 | 2.2 min |
+| Sonnet, all 18 tasks, final version | 18/18 | 11.6 | 2 | $1.66 | 5.7 min |
+
+What the Haiku transcripts showed and Faz 6 fixed: `SystemService.Evaluate`
+(used by `catia_capture_view` and other read tools) could make another open
+document active, so an assembly turned into its last part (W11); the server
+now activates the previous document again. A rectangular pattern on edges
+CATIA cannot use answered a bare `0x8000FFFF` (now a message naming straight
+adjacent edges or no edges); assembly constraints on `Face.N` names failed
+deep in CATIA (now refused with the origin-plane alternative); the W10 check
+looked at element names instead of the measured surface area. The one W8
+failure left was an agent that moved a constrained component instead of
+fixing the constraint.
+
+The first run's failures (Faz 5): one task expectation was wrong (W6), a part added
 with `catia_add_new_part` could not be given geometry (W8, now
 `catia_add_component(document_name)`), and there was no isometric view (W9,
 now `plane="isometric"`). The version before Faz 0 cannot run the write

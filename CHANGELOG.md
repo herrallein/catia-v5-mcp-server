@@ -5,6 +5,35 @@ All notable changes to this project are documented here.
 ## [Unreleased]
 
 ### Added
+- **Faz 6**: `catia_get_tree(detailed=true)` on a drawing lists each view's
+  kind (CatViewType: front, isometric, section, detail ...) and the part axis
+  it looks along; `catia_get_element_info` measures tree-named elements such
+  as GSD surfaces, curves and points (area, perimeter, length, centre);
+  six harder evaluation tasks (surface, kinematics, sketch on a face, single
+  edge fillet, undo, section view), `--repeat`, `--max-cost` and checks on
+  the document the agent left active.
+
+### Fixed (Faz 6)
+- `catia_drawing_add_view` removes its view again when defining it fails
+  (no empty view is left on the sheet).
+- `catia_drawing_list_view_geometry` answers `UNSUPPORTED_CAPABILITY` for a
+  view with nothing drawn in it: V5R20 automation does not expose generated
+  projection geometry (checked with GeometricElements and Selection.Search).
+- `SystemService.Evaluate` could make another open document the active one
+  (seen with `catia_capture_view` on an assembly whose parts are open in
+  their own windows): every read tool now activates the previous document
+  again and fails if it cannot (the opt-in `catia_run_vbscript` is left raw).
+- `catia_rect_pattern` explains the bare `0x8000FFFF` CATIA answers for
+  edges it cannot use as directions; other errors are passed on unchanged.
+- Assembly constraints refuse `Face.N` / `Edge.N` / `Vertex.N` names with the
+  origin-plane alternative instead of failing inside CATIA.
+- `catia_get_element_info` refuses empty and wildcard names, labels a solid
+  feature `solid` with its `volume_mm3`, and points to
+  `catia_sketch_get_geometry` for sketches.
+- The evaluation runner and the live suite ignore CATIA's own feature
+  catalogs (`.CATfct`), which a fresh CATIA session loads with its first
+  part or drawing.
+
 - **Agent interface**: server instructions sent at initialization; a title
   and MCP annotations on every tool; closed input schemas
   (`additionalProperties: false`), so misspelt arguments are rejected.

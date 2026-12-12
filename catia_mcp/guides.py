@@ -76,7 +76,8 @@ an isometric view, catia_drawing_projection_view for the others,
 catia_drawing_section_view, catia_drawing_detail_view. Dimensions of
 generated geometry come only from 3D sketch constraints:
 catia_drawing_generate_dimensions. Text and tables:
-catia_drawing_add_text, catia_drawing_add_table.
+catia_drawing_add_text, catia_drawing_add_table. Check the result with
+catia_get_tree(detailed=true): view_details gives each view's kind and axis.
 
 ## Parameters and formulas
 catia_get_parameters (filter, limit), catia_create_parameter (new or set),

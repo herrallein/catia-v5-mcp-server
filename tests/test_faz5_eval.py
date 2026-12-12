@@ -13,7 +13,7 @@ import run_eval  # noqa: E402
 
 def test_tasks_are_well_formed():
     tasks = run_eval.load_tasks()
-    assert len(tasks) == 12 and len({t["id"] for t in tasks}) == 12
+    assert len(tasks) == 18 and len({t["id"] for t in tasks}) == 18
     for task in tasks:
         assert task["mode"] in ("write", "read") and task["prompt"]
         assert task["checks"], task["id"]
@@ -68,7 +68,7 @@ def test_report_summary(tmp_path):
     summary = run_eval.write_report(rows, tmp_path, "x")
     assert summary["passed"] == 1 and summary["tasks"] == 2
     assert summary["mean_tool_calls"] == 10 and summary["minutes"] == 1.0
-    assert (tmp_path / "results_x.csv").read_text(encoding="utf-8").startswith("label,id")
+    assert (tmp_path / "results_x.csv").read_text(encoding="utf-8").startswith("label,model,attempt,id")
 
 
 def test_numbers_in_reads_space_thousands_and_unicode_minus():
