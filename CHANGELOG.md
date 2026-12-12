@@ -13,6 +13,16 @@ All notable changes to this project are documented here.
   edge fillet, undo, section view), `--repeat`, `--max-cost` and checks on
   the document the agent left active.
 
+### Fixed (Faz 7)
+- `catia_undo_last` leaves the edition of a sketch before deleting it: deleting a
+  sketch still in edition made CATIA V5R20 show a modal "Error Cutting Data"
+  dialog that locked the CATIA window until clicked (found after the Faz 6
+  evaluation, reproduced live).
+- The evaluation runner and the live suite leave sketch edition before closing
+  their test parts, and scan CATIA's windows (new `catia_mcp/ui_check.py`): a
+  dialog or a topmost balloon already on screen stops them before they start,
+  one left after a task or scenario fails the run. Nothing is clicked.
+
 ### Fixed (Faz 6)
 - `catia_drawing_add_view` removes its view again when defining it fails
   (no empty view is left on the sheet).

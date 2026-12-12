@@ -397,7 +397,9 @@ the agent's server with `--protect-open-documents`; read tasks prepare a part
 and run the agent in `--read-only` mode. The runner closes, without saving,
 only documents that appeared during a task and were never saved to disk, and
 stops (after cleaning up) if the document list does not come back or anything
-fails. Do not work in CATIA while it runs. `--repeat N` runs every task N
+fails. Do not work in CATIA while it runs. A CATIA dialog or topmost balloon
+on screen stops the run (before it starts, or after the task that left it):
+close it by hand, the runner clicks nothing. `--repeat N` runs every task N
 times, `--model haiku` picks the agent model, `--only W5_hole_pattern,...`
 picks tasks and `--max-cost` stops (after cleaning up) when the total cost
 passes the limit. A write task also fails when the result document is not the

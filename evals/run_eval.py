@@ -40,6 +40,10 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+
+from catia_mcp.ui_check import describe, leftover_windows  # noqa: E402
+
 TASKS = Path(__file__).with_name("tasks.jsonl")
 
 RULES = {
@@ -189,6 +193,10 @@ class Control:
                 if name not in await self.documents():
                     continue
                 if await self.activate(name):
+                    if name.lower().endswith(".catpart"):
+                        # leave a sketch the agent left in edition (best effort:
+                        # it fails harmlessly when no sketch is open)
+                        await self.call("catia_close_sketch")
                     ok, _ = await self.call("catia_close_document", {"save": False})
                     progress = progress or ok
             if not progress:
@@ -377,6 +385,11 @@ async def run(args: argparse.Namespace, rows: list[dict[str, Any]]) -> None:
             await session.initialize()
             control = Control(session)
             await control.call("catia_connect")
+            windows = leftover_windows()
+            if windows:
+                raise EvalAbort(
+                    f"CATIA already shows {describe(windows)}; close it before the run"
+                )
             start_docs = await control.documents()
             for attempt in range(1, args.repeat + 1):
                 for task in tasks:
@@ -391,6 +404,17 @@ async def run(args: argparse.Namespace, rows: list[dict[str, Any]]) -> None:
                         leftovers = await control.close_new(start_docs)
                     if leftovers:
                         raise EvalAbort(f"could not close {leftovers}; stopping")
+                    windows = leftover_windows()
+                    if windows:
+                        # A modal dialog or a topmost balloon blocks the user and
+                        # the next tasks: report it, click nothing, stop.
+                        found = f"CATIA window left on screen: {describe(windows)}"
+                        if rows and rows[-1]["id"] == task["id"]:
+                            rows[-1]["success"] = False
+                            rows[-1]["problems"] = "; ".join(
+                                p for p in (rows[-1]["problems"], found) if p
+                            )
+                        raise EvalAbort(f"{task['id']}#{attempt}: {found}")
                     spent = sum(row.get("cost_usd") or 0 for row in rows)
                     if args.max_cost and spent > args.max_cost:
                         raise EvalAbort(f"cost {spent:.2f} USD passed --max-cost {args.max_cost}")
