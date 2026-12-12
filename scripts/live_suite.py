@@ -29,6 +29,10 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+
+from catia_mcp.ui_check import describe, leftover_windows  # noqa: E402
+
 TOLERANCE = 1e-3  # relative
 
 
@@ -125,6 +129,9 @@ class Suite:
                     f"active document is {active!r}, not the test document {name!r}; "
                     "not closing anything"
                 )
+            if name.lower().endswith(".catpart"):
+                # leave a sketch still in edition first (fails harmlessly otherwise)
+                await self.call("catia_close_sketch", ok=None)
             await self.call("catia_close_document", {"save": False})
             self.created.pop()
 
@@ -636,7 +643,7 @@ async def run(out: Path, only: list[str]) -> dict[str, Any]:
     script_params = StdioServerParameters(
         command=sys.executable, args=["-m", "catia_mcp", "--enable-script-tool"], env=env
     )
-    report: dict[str, Any] = {"scenarios": {}, "started": time.strftime("%Y-%m-%d %H:%M:%S")}
+    report: dict[str, Any] = {"scenarios": {}, "documents_unchanged": False, "leftover_windows": [], "started": time.strftime("%Y-%m-%d %H:%M:%S")}
     async with stdio_client(write_params) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
@@ -645,6 +652,9 @@ async def run(out: Path, only: list[str]) -> dict[str, Any]:
             if status["data"]["worker_busy"]:
                 raise SuiteFailure("server busy at start")
             await suite.call("catia_connect")
+            windows = leftover_windows()
+            if windows:
+                raise SuiteFailure(f"CATIA already shows {describe(windows)}; close it first")
             documents_before = await suite.documents()
             report["documents_before"] = documents_before
             for name in only:
@@ -672,7 +682,9 @@ async def run(out: Path, only: list[str]) -> dict[str, Any]:
             documents_after = await suite.documents()
             report["documents_after"] = documents_after
             report["documents_unchanged"] = documents_after == documents_before
-    report["ok"] = report["documents_unchanged"] and all(
+            # dialogs or topmost balloons CATIA left on screen (reported, never clicked)
+            report["leftover_windows"] = leftover_windows()
+    report["ok"] = report["documents_unchanged"] and not report["leftover_windows"] and all(
         item["ok"] for item in report["scenarios"].values()
     )
     return report
@@ -694,6 +706,7 @@ def main() -> int:
         json.dumps(report, indent=1, ensure_ascii=False, default=str), encoding="utf-8"
     )
     print("documents unchanged:", report["documents_unchanged"])
+    print("CATIA windows left on screen:", describe(report["leftover_windows"]) or "none")
     print("RESULT:", "PASS" if report["ok"] else "FAIL")
     return 0 if report["ok"] else 1
 

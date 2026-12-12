@@ -268,3 +268,59 @@ def test_named_element_info_labels_a_solid(monkeypatch):
     tools._read_measurable_array = lambda m, method, n: (_ for _ in ()).throw(RuntimeError())
     info = tools.named_element_info("Pad.1", object())
     assert info["kind"] == "solid" and info["volume_mm3"] == 1000.0 and info["area_mm2"] == 700.0
+
+
+def test_ui_check_reports_dialogs_and_topmost_windows(monkeypatch):
+    import catia_mcp.ui_check as ui
+
+    windows = {
+        1: ("CATIA V5", "Afx:main", 0, True),
+        2: ("Error Cutting Data", "#32770", 0, True),
+        3: ("Several editors are opened", "Afx:balloon", ui.win32con.WS_EX_TOPMOST, True),
+        4: ("Sketcher", "Afx:toolbar", 0, True),
+        5: ("Hidden dialog", "#32770", 0, False),
+    }
+    children = {2: [("Static", "you cannot delete a sketch that is in edition.")]}
+    monkeypatch.setattr(ui.win32gui, "EnumWindows", lambda cb, x: [cb(h, x) for h in windows])
+    monkeypatch.setattr(ui.win32process, "GetWindowThreadProcessId", lambda h: (0, 42))
+    monkeypatch.setattr(ui.win32gui, "IsWindowVisible", lambda h: windows[h][3])
+    monkeypatch.setattr(ui.win32gui, "GetWindowLong", lambda h, i: windows[h][2])
+    monkeypatch.setattr(ui.win32gui, "GetClassName",
+                        lambda h: windows[h][1] if h in windows else "Static")
+    monkeypatch.setattr(ui.win32gui, "GetWindowText", lambda h: windows[h][0] if h in windows
+                        else {100: "you cannot delete a sketch that is in edition."}[h])
+    monkeypatch.setattr(ui.win32gui, "EnumChildWindows",
+                        lambda h, cb, x: [cb(100, x) for _ in children.get(h, [])])
+    found = ui.leftover_windows({42})
+    assert [w["title"] for w in found] == ["Error Cutting Data", "Several editors are opened"]
+    assert "in edition" in found[0]["text"] and found[1]["kind"] == "topmost window"
+    assert "Error Cutting Data" in ui.describe(found)
+    assert ui.leftover_windows(set()) == []
+
+
+def test_undo_last_leaves_sketch_edition_before_deleting():
+    from catia_mcp.tools.part_design import PartDesignTools
+
+    events = []
+    sketch = SimpleNamespace(Name="Sketch.1", CloseEdition=lambda: events.append("close"))
+    entry = SimpleNamespace(kind="sketch", name="Sketch.1", obj=sketch)
+    created = [entry]
+    sel = SimpleNamespace(Clear=lambda: None, Add=lambda o: None,
+                          Delete=lambda: events.append("delete"))
+    part = SimpleNamespace(Update=lambda: None)
+    conn = SimpleNamespace(
+        ensure_connected=lambda: None, get_active_part=lambda: part, hso=sel,
+        created_in=lambda p: list(created),
+        forget_created=lambda p, name: created.remove(entry) if entry in created else None,
+        notify_deleted=lambda names: None, refresh_display=lambda: None,
+    )
+    tools = PartDesignTools(conn)
+    tools._find_named = lambda p, name: sketch
+    tools._undo_blocker = lambda p, e, t: ""
+    import catia_mcp.tools.part_design as pd
+    pd.same_com_object, original = (lambda a, b: a is b), pd.same_com_object
+    try:
+        text = tools._undo_last(1)
+    finally:
+        pd.same_com_object = original
+    assert events == ["close", "delete"] and "Removed sketch 'Sketch.1'" in text

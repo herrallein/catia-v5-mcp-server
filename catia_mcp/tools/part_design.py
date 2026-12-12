@@ -1276,6 +1276,14 @@ class PartDesignTools:
             if blocker:
                 stop = f" Stopped at {entry.kind} '{entry.name}': {blocker}"
                 break
+            if entry.kind == "sketch":
+                # Deleting a sketch still open in edition makes CATIA show a modal
+                # "Error Cutting Data" dialog that blocks the user until clicked
+                # (field-checked on V5R20, Faz 7); leave the edition first.
+                try:
+                    target.CloseEdition()
+                except Exception:
+                    pass
             sel = self.conn.hso
             try:
                 sel.Clear()
